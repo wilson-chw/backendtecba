@@ -1,0 +1,139 @@
+import io
+from datetime import date
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import cm
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.services.pdf_utils import (
+    NARANJA, encabezado_institucional, caja_resumen,
+)
+
+_PW = landscape(A4)[0] - 3 * cm  # usable width: 1.5 cm margins each side
+
+
+def generar_planilla_sesion(db: Session, sesion_id: int) -> bytes:
+    sesion = db.execute(text("""
+        SELECT
+            sa.id,
+            sa.fecha_clase,
+            sa.hora_inicio,
+            sa.hora_fin,
+            sa.estado_sesion,
+            a.nombre        AS asignatura_nombre,
+            c.nombre        AS carrera_nombre,
+            pa.nombre       AS periodo_nombre,
+            t.nombre        AS turno_nombre,
+            CONCAT(d.nombres, ' ', d.apellidos) AS docente_nombre
+        FROM sgetecba.sesiones_asistencia sa
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.asignaciones_docente ad ON ad.id = sa.asignacion_docente_id
+        LEFT JOIN sgetecba.docentes d ON d.id = ad.docente_id
+        WHERE sa.id = :sid AND sa.eliminado_en IS NULL
+        LIMIT 1
+    """), {"sid": sesion_id}).mappings().first()
+
+    if not sesion:
+        return b""
+
+    alumnos = db.execute(text("""
+        SELECT
+            ROW_NUMBER() OVER (ORDER BY e.nombre_completo) AS nro,
+            COALESCE(i.codigo_estudiante_origen, e.codigo_estudiante, '') AS codigo,
+            e.nombre_completo,
+            e.cedula_identidad
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.estudiantes e ON e.id = i.estudiante_id
+        JOIN sgetecba.sesiones_asistencia sa ON sa.oferta_asignatura_id = i.oferta_asignatura_id
+        WHERE sa.id = :sid
+          AND i.eliminado_en IS NULL
+          AND i.activo = true
+          AND e.eliminado_en IS NULL
+        ORDER BY e.nombre_completo
+    """), {"sid": sesion_id}).all()
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        leftMargin=1.5 * cm,
+        rightMargin=1.5 * cm,
+        topMargin=1.5 * cm,
+        bottomMargin=1.5 * cm,
+    )
+
+    elementos = []
+
+    fecha_str = ""
+    if sesion["fecha_clase"]:
+        f: date = sesion["fecha_clase"]
+        fecha_str = f"{f.day:02d}/{f.month:02d}/{f.year}"
+
+    hora_str = ""
+    if sesion["hora_inicio"] and sesion["hora_fin"]:
+        hora_str = f"{str(sesion['hora_inicio'])[:5]} – {str(sesion['hora_fin'])[:5]}"
+
+    elementos += encabezado_institucional(_PW, "Planilla de Asistencia")
+    elementos += caja_resumen([
+        ("Materia",  sesion["asignatura_nombre"] or "—"),
+        ("Carrera",  sesion["carrera_nombre"] or "—"),
+        ("Docente",  sesion["docente_nombre"] or "—"),
+        ("Período",  sesion["periodo_nombre"] or "—"),
+        ("Fecha",    fecha_str or "—"),
+        ("Horario",  hora_str or "—"),
+        ("Turno",    sesion["turno_nombre"] or "—"),
+        ("Estado",   sesion["estado_sesion"] or "—"),
+    ], _PW)
+
+    cabecera = [["#", "Código", "Nombre Completo", "C.I.", "Firma"]]
+    filas = cabecera + [
+        [str(r[0]), r[1] or "", r[2] or "", r[3] or "", ""]
+        for r in alumnos
+    ]
+
+    tabla_alumnos = Table(
+        filas,
+        colWidths=[1 * cm, 3 * cm, 11 * cm, 3.5 * cm, 9 * cm],
+        repeatRows=1,
+    )
+    tabla_alumnos.setStyle(TableStyle([
+        ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE",      (0, 0), (-1, -1), 9),
+        ("BACKGROUND",    (0, 0), (-1, 0), NARANJA),
+        ("TEXTCOLOR",     (0, 0), (-1, 0), colors.white),
+        ("ALIGN",         (0, 0), (1, -1), "CENTER"),
+        ("ALIGN",         (3, 0), (3, -1), "CENTER"),
+        ("ROWBACKGROUNDS",(0, 1), (-1, -1), [colors.white, colors.HexColor("#F8F9FA")]),
+        ("GRID",          (0, 0), (-1, -1), 0.4, colors.HexColor("#DEE2E6")),
+        ("LINEBELOW",     (0, 0), (-1, 0), 1, NARANJA),
+        ("TOPPADDING",    (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("MINROWHEIGHT",  (0, 1), (-1, -1), 1 * cm),
+    ]))
+    elementos.append(tabla_alumnos)
+
+    elementos.append(Spacer(1, 1 * cm))
+    firmas = Table(
+        [["_______________________________", "", "_______________________________"],
+         ["Firma del Docente", "", "Sello / V°B° Secretaría"]],
+        colWidths=[8 * cm, 8 * cm, 8 * cm],
+    )
+    firmas.setStyle(TableStyle([
+        ("ALIGN",    (0, 0), (-1, -1), "CENTER"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+        ("TOPPADDING", (0, 1), (-1, 1), 2),
+    ]))
+    elementos.append(firmas)
+
+    doc.build(elementos)
+    buffer.seek(0)
+    return buffer.read()

@@ -1,0 +1,994 @@
+import os
+import shutil
+from datetime import date, datetime
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import require_roles
+from app.core.roles import (
+    ACADEMIC_READ_ROLES,
+    ACADEMIC_WRITE_ROLES,
+    CATALOG_READ_ROLES,
+    INSCRIPTION_ROLES,
+    ROLE_ADMIN_CAJERA,
+    ROLE_DIRECCION,
+    ROLE_MKT,
+)
+
+STUDENT_READ_ROLES = tuple(set(ACADEMIC_READ_ROLES + INSCRIPTION_ROLES))
+from app.crud.estudiantes_crud import (
+    create_estudiante,
+    delete_estudiante,
+    get_estudiante_by_id,
+    list_estados_estudiante,
+    list_estudiantes,
+    update_activo_estudiante,
+    update_estado_estudiante,
+    update_estudiante,
+)
+from app.realtime.service import ACADEMIC_ROLE_CODES, emit_entity_event
+from app.services.estudiantes_excel import (
+    exportar_estudiantes_excel,
+    generar_plantilla_estudiantes,
+    importar_estudiantes_excel,
+)
+from app.services.estudiantes_identificadores import generar_identificadores
+from app.schemas.common import GeneroRead, PaginatedResponse
+from app.schemas.estudiantes import (
+    EstadoEstudianteRead,
+    EstudianteActivoUpdate,
+    EstudianteCreate,
+    EstudianteEstadoUpdate,
+    EstudianteRead,
+    EstudianteReinscripcionMKT,
+    EstudianteUpdate,
+)
+
+_UPLOADS_BASE = os.path.normpath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "uploads", "estudiantes")
+)
+
+router = APIRouter()
+
+
+@router.get("/catalogos/generos", response_model=list[GeneroRead])
+def get_generos(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[GeneroRead]:
+    rows = db.execute(
+        text("SELECT id, codigo, nombre FROM sgetecba.generos WHERE activo = true ORDER BY id")
+    ).mappings().all()
+    return [GeneroRead(id=row["id"], codigo=row["codigo"], nombre=row["nombre"]) for row in rows]
+
+
+@router.get("/catalogos/planes-pago")
+def get_planes_pago(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[dict]:
+    rows = db.execute(
+        text("SELECT id, codigo, nombre FROM sgetecba.planes_pago WHERE activo = true ORDER BY id")
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.get("/catalogos/tipos-beca")
+def get_tipos_beca(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[dict]:
+    rows = db.execute(
+        text("SELECT id, codigo, nombre, porcentaje_descuento FROM sgetecba.tipos_beca WHERE activo = true ORDER BY porcentaje_descuento DESC")
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.get("/catalogos/turnos")
+def get_turnos_catalogo(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[dict]:
+    rows = db.execute(
+        text("SELECT id, nombre FROM sgetecba.turnos WHERE activo = true ORDER BY id")
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.get("/catalogos/periodos")
+def get_periodos_catalogo(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[dict]:
+    rows = db.execute(
+        text("SELECT id, nombre FROM sgetecba.periodos_academicos WHERE activo = true ORDER BY id DESC")
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.get("/catalogos/registradores")
+def get_registradores_catalogo(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[dict]:
+    rows = db.execute(
+        text("""
+            SELECT u.id, u.nombre_completo, r.nombre AS rol_nombre, r.codigo AS rol_codigo
+            FROM sgetecba.usuarios u
+            LEFT JOIN sgetecba.usuario_roles ur ON ur.usuario_id = u.id
+            LEFT JOIN sgetecba.roles r ON r.id = ur.rol_id
+            WHERE u.activo = true AND u.eliminado_en IS NULL
+            ORDER BY u.nombre_completo
+        """)
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.get("/estados", response_model=list[EstadoEstudianteRead])
+def get_estados_estudiante(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
+) -> list[EstadoEstudianteRead]:
+    return list_estados_estudiante(db=db)
+
+
+@router.get("", response_model=PaginatedResponse[EstudianteRead])
+def get_estudiantes(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    search: str | None = Query(default=None),
+    estado_estudiante_id: int | None = Query(default=None),
+    genero_id: int | None = Query(default=None),
+    activo: bool | None = Query(default=None),
+    registrado_por_id: int | None = Query(default=None),
+    ci_duplicado: bool | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> PaginatedResponse[EstudianteRead]:
+    # Si el usuario tiene rol MKT, solo puede ver los estudiantes que él mismo registró.
+    # En el panel de Admin / Asistente Académico ven todo en general.
+    filtro_registrador = registrado_por_id
+    if current_user.get("role_code") == ROLE_MKT:
+        filtro_registrador = current_user["user_id"]
+
+    return list_estudiantes(
+        db=db,
+        page=page,
+        page_size=page_size,
+        search=search,
+        estado_estudiante_id=estado_estudiante_id,
+        genero_id=genero_id,
+        activo=activo,
+        registrado_por_id=filtro_registrador,
+        ci_duplicado=ci_duplicado,
+    )
+
+
+@router.post("", response_model=EstudianteRead, status_code=status.HTTP_201_CREATED)
+def registrar_estudiante(
+    data: EstudianteCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> EstudianteRead:
+    try:
+        registrador = data.registrado_por_id or current_user["user_id"]
+        estudiante = create_estudiante(
+            db=db,
+            data=data,
+            registrado_por_id=registrador,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="El código de estudiante ya está en uso. Ingresá otro código.",
+        ) from e
+    emit_entity_event(
+        entity="estudiante",
+        action="created",
+        record_id=estudiante.id,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={"nombre_completo": estudiante.nombre_completo},
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+    return estudiante
+
+
+@router.get("/identificadores-preview")
+def preview_identificadores_estudiante(
+    carrera_id: int | None = Query(default=None),
+    nombres: str = Query(default=""),
+    apellido_paterno: str | None = Query(default=None),
+    apellido_materno: str | None = Query(default=None),
+    anio: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> dict:
+    """Previsualiza el código y correo institucional que se asignarán al registrar."""
+    return generar_identificadores(
+        db,
+        carrera_id=carrera_id,
+        nombres=nombres,
+        apellido_paterno=apellido_paterno,
+        apellido_materno=apellido_materno,
+        anio_ingreso=anio,
+        bloquear=False,
+    )
+
+
+@router.get("/formato-excel")
+def descargar_formato_estudiantes(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
+) -> Response:
+    """Plantilla Excel con todas las columnas y catálogos para cargar estudiantes."""
+    contenido = generar_plantilla_estudiantes(db)
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="Formato_Estudiantes_TECBA.xlsx"',
+        },
+    )
+
+
+@router.get("/exportar-excel")
+def exportar_estudiantes(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
+) -> Response:
+    """Exporta todos los estudiantes registrados con sus datos completos."""
+    contenido = exportar_estudiantes_excel(db)
+    fecha = date.today().strftime("%Y%m%d")
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="Estudiantes_TECBA_{fecha}.xlsx"',
+        },
+    )
+
+
+@router.post("/importar-excel")
+async def importar_estudiantes(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> dict:
+    """Importa estudiantes desde el formato Excel completado."""
+    nombre = file.filename or ""
+    if not nombre.lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El archivo debe ser .xlsx generado desde el formato de estudiantes.",
+        )
+
+    contenido = await file.read()
+    if len(contenido) > 20 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="El archivo supera el límite de 20 MB.",
+        )
+
+    try:
+        resultado = importar_estudiantes_excel(
+            db=db,
+            file_bytes=contenido,
+            registrado_por_id=current_user["user_id"],
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    emit_entity_event(
+        entity="estudiante",
+        action="imported",
+        record_id="importacion-excel",
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={
+            "creados": resultado["creados"],
+            "omitidos": resultado["omitidos"],
+        },
+        related_modules=["dashboard", "estudiantes"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+    return resultado
+
+
+@router.delete("/limpiar-datos", status_code=status.HTTP_200_OK)
+def limpiar_datos_estudiantes(
+    confirmar: bool = Query(default=False, description="Debe enviarse confirmar=true"),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles("ADMIN")),
+) -> dict:
+    """
+    Elimina todos los estudiantes y sus datos operativos: inscripciones,
+    matrículas, pagos, planes, becas, asistencias, faltas y calificaciones.
+    Conserva períodos, mallas, carreras, materias, usuarios y catálogos.
+    """
+    if not confirmar:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Debés enviar confirmar=true para ejecutar esta operación destructiva.",
+        )
+
+    student_ids = db.execute(
+        text("SELECT id FROM sgetecba.estudiantes")
+    ).scalars().all()
+
+    totales = db.execute(text("""
+        SELECT
+            (SELECT COUNT(*) FROM sgetecba.estudiantes) AS estudiantes,
+            (SELECT COUNT(*) FROM sgetecba.inscripciones) AS inscripciones,
+            (SELECT COUNT(*) FROM sgetecba.matriculaciones) AS matriculaciones,
+            (SELECT COUNT(*) FROM sgetecba.planes_pago_estudiante) AS planes,
+            (SELECT COUNT(*) FROM sgetecba.pagos_estudiante) AS pagos,
+            (SELECT COUNT(*) FROM sgetecba.becas_estudiante) AS becas
+    """)).mappings().first()
+
+    # Hijos primero para respetar las claves foráneas.
+    db.execute(text("DELETE FROM sgetecba.beca_aplicaciones"))
+    db.execute(text("DELETE FROM sgetecba.pagos_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.plan_pago_items"))
+    db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.becas_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.calificaciones"))
+    db.execute(text("DELETE FROM sgetecba.faltas"))
+    db.execute(text("DELETE FROM sgetecba.detalle_asistencia"))
+    db.execute(text("DELETE FROM sgetecba.abandonos_estudiantes"))
+    db.execute(text("DELETE FROM sgetecba.inscripciones"))
+    db.execute(text("DELETE FROM sgetecba.matriculaciones"))
+    db.execute(text("DELETE FROM sgetecba.estudiante_carreras"))
+    db.execute(text("DELETE FROM sgetecba.estudiante_facultades"))
+    db.execute(text("DELETE FROM sgetecba.estudiantes"))
+    db.commit()
+
+    # Los documentos cargados por estudiante también se eliminan del disco.
+    for estudiante_id in student_ids:
+        shutil.rmtree(os.path.join(_UPLOADS_BASE, str(estudiante_id)), ignore_errors=True)
+
+    return {
+        "ok": True,
+        "mensaje": (
+            "Se eliminaron todos los estudiantes y sus datos operativos. "
+            "Se conservaron períodos, mallas, carreras, materias, docentes, usuarios y catálogos."
+        ),
+        "eliminados": {
+            "estudiantes": int(totales["estudiantes"] or 0),
+            "inscripciones": int(totales["inscripciones"] or 0),
+            "matriculaciones": int(totales["matriculaciones"] or 0),
+            "planes": int(totales["planes"] or 0),
+            "pagos": int(totales["pagos"] or 0),
+            "becas": int(totales["becas"] or 0),
+        },
+    }
+
+
+@router.get("/{estudiante_id}", response_model=EstudianteRead)
+def get_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
+) -> EstudianteRead:
+    estudiante = get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
+    if not estudiante:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    return estudiante
+
+
+@router.get("/{estudiante_id}/ficha-pdf")
+def descargar_ficha_inscripcion_pdf(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
+) -> Response:
+    """Genera y descarga el PDF oficial de la Ficha de Inscripción del Estudiante con el logo institucional y quién lo inscribió."""
+    from app.services.ficha_inscripcion_pdf import generar_ficha_inscripcion_pdf
+
+    estudiante = get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
+    if not estudiante:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    pdf_bytes = generar_ficha_inscripcion_pdf(estudiante.model_dump())
+    codigo = estudiante.codigo_estudiante or f"EST-{estudiante.id}"
+    nombre_archivo = f"Ficha_Inscripcion_{codigo}.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre_archivo}"',
+        },
+    )
+
+
+@router.put("/{estudiante_id}", response_model=EstudianteRead)
+def editar_estudiante(
+    estudiante_id: int,
+    data: EstudianteUpdate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> EstudianteRead:
+    try:
+        estudiante = update_estudiante(db=db, estudiante_id=estudiante_id, data=data)
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="El código de estudiante ya está en uso. Ingresá otro código.",
+        ) from e
+    if not estudiante:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    emit_entity_event(
+        entity="estudiante",
+        action="updated",
+        record_id=estudiante.id,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={"nombre_completo": estudiante.nombre_completo},
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+    return estudiante
+
+
+@router.delete("/{estudiante_id}", status_code=status.HTTP_204_NO_CONTENT)
+def eliminar_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> None:
+    eliminado = delete_estudiante(db=db, estudiante_id=estudiante_id)
+    if not eliminado:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    emit_entity_event(
+        entity="estudiante",
+        action="deleted",
+        record_id=estudiante_id,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+
+
+@router.patch("/{estudiante_id}/estado", response_model=EstudianteRead)
+def cambiar_estado_estudiante(
+    estudiante_id: int,
+    data: EstudianteEstadoUpdate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> EstudianteRead:
+    estudiante = update_estado_estudiante(db=db, estudiante_id=estudiante_id, data=data)
+    if not estudiante:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    emit_entity_event(
+        entity="estudiante",
+        action="status_changed",
+        record_id=estudiante.id,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={"estado_estudiante_id": data.estado_estudiante_id},
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+    return estudiante
+
+
+@router.patch("/{estudiante_id}/activo", response_model=EstudianteRead)
+def cambiar_activo_estudiante(
+    estudiante_id: int,
+    data: EstudianteActivoUpdate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> EstudianteRead:
+    estudiante = update_activo_estudiante(db=db, estudiante_id=estudiante_id, data=data)
+    if not estudiante:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    emit_entity_event(
+        entity="estudiante",
+        action="status_changed",
+        record_id=estudiante.id,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={"activo": data.activo},
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+    return estudiante
+
+
+@router.patch("/{estudiante_id}/reinscripcion", response_model=EstudianteRead)
+def reinscripcion_mkt(
+    estudiante_id: int,
+    data: EstudianteReinscripcionMKT,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> EstudianteRead:
+    # Marketing solo puede corregir estudiantes que él mismo registró.
+    info = db.execute(
+        text("""
+            SELECT
+                e.registrado_por_id, e.nombres, e.apellido_paterno, e.apellido_materno,
+                e.carrera_id, e.codigo_estudiante, e.correo_institucional,
+                e.gestion_ingreso, e.fecha_inscripcion,
+                ee.codigo AS estado_codigo
+            FROM sgetecba.estudiantes e
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE e.id = :id AND e.eliminado_en IS NULL
+        """),
+        {"id": estudiante_id},
+    ).mappings().first()
+    if not info:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    if current_user.get("role_code") == ROLE_MKT and info["registrado_por_id"] != current_user["user_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tenés permisos para editar este estudiante.",
+        )
+
+    _COLS_RENOMBRADAS = {"telefono": "phone"}
+    fields = {}
+    for key, value in data.model_dump(exclude_unset=True).items():
+        fields[_COLS_RENOMBRADAS.get(key, key)] = value
+    if not fields:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No hay campos para actualizar.")
+    if "nombres" in fields and not str(fields["nombres"] or "").strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El nombre del estudiante es obligatorio.")
+
+    # Mientras siga siendo preinscrito, la carrera seleccionada es también su
+    # carrera de interés. Al matricularse, estudiantes.carrera_id cambia a la
+    # carrera real y este campo conserva la preinscripción original.
+    if "carrera_id" in fields and info["estado_codigo"] == "PREINSCRITO":
+        fields["carrera_preinscripcion_id"] = fields["carrera_id"]
+
+    if not info["codigo_estudiante"] or not info["correo_institucional"]:
+        fecha_referencia = info["gestion_ingreso"] or info["fecha_inscripcion"]
+        generado = generar_identificadores(
+            db,
+            carrera_id=fields.get("carrera_id") or info["carrera_id"],
+            nombres=fields.get("nombres") or info["nombres"],
+            apellido_paterno=fields.get("apellido_paterno") or info["apellido_paterno"],
+            apellido_materno=fields.get("apellido_materno") or info["apellido_materno"],
+            anio_ingreso=fecha_referencia.year if fecha_referencia else None,
+            bloquear=True,
+        )
+        if not info["codigo_estudiante"]:
+            fields["codigo_estudiante"] = generado["codigo_estudiante"]
+        if not info["correo_institucional"]:
+            fields["correo_institucional"] = generado["correo_institucional"]
+
+    set_clauses = ", ".join(f"{col} = :{col}" for col in fields)
+    fields["estudiante_id"] = estudiante_id
+    try:
+        db.execute(
+            text(
+                f"UPDATE sgetecba.estudiantes SET {set_clauses}, actualizado_en = NOW() "
+                "WHERE id = :estudiante_id AND eliminado_en IS NULL"
+            ),
+            fields,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="La cédula o el código generado ya está registrado en otro estudiante. Reintentá guardar.",
+        )
+    estudiante = get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
+    if not estudiante:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+    emit_entity_event(
+        entity="estudiante",
+        action="updated",
+        record_id=estudiante.id,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={"nombre_completo": estudiante.nombre_completo},
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+    return estudiante
+
+
+@router.post("/{estudiante_id}/fotos")
+def upload_foto_estudiante(
+    estudiante_id: int,
+    tipo: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*INSCRIPTION_ROLES, ROLE_ADMIN_CAJERA, ROLE_DIRECCION)),
+) -> dict:
+    tipos_validos = {"ci", "diploma", "perfil", "beca"}
+    if tipo not in tipos_validos:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"tipo inválido. Opciones: {', '.join(tipos_validos)}")
+    est = get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
+    if not est:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    content_type = file.content_type or ""
+    if "jpeg" in content_type or "jpg" in content_type:
+        ext = ".jpg"
+    elif "png" in content_type:
+        ext = ".png"
+    elif "webp" in content_type:
+        ext = ".webp"
+    elif "pdf" in content_type:
+        ext = ".pdf"
+    else:
+        _, dot_ext = os.path.splitext(file.filename or "")
+        ext = dot_ext.lower() if dot_ext else ".jpg"
+
+    student_dir = os.path.join(_UPLOADS_BASE, str(estudiante_id))
+    os.makedirs(student_dir, exist_ok=True)
+
+    # La carta de beca puede cambiar por una nueva resolución: se conserva
+    # cada versión con un nombre distinto. Los otros documentos se reemplazan.
+    if tipo == "beca":
+        file_name = f"beca_{datetime.now():%Y%m%d%H%M%S%f}{ext}"
+    else:
+        for existing in os.listdir(student_dir):
+            base, _ = os.path.splitext(existing)
+            if base.lower() == tipo:
+                try:
+                    os.remove(os.path.join(student_dir, existing))
+                except OSError:
+                    pass
+        file_name = f"{tipo}{ext}"
+
+    file_path = os.path.join(student_dir, file_name)
+    content = file.file.read()
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    return {"url": f"/uploads/estudiantes/{estudiante_id}/{file_name}", "tipo": tipo}
+
+
+@router.get("/{estudiante_id}/fotos")
+def get_fotos_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*INSCRIPTION_ROLES, ROLE_ADMIN_CAJERA, ROLE_DIRECCION)),
+) -> dict:
+    est = get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
+    if not est:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    student_dir = os.path.join(_UPLOADS_BASE, str(estudiante_id))
+    fotos = {"ci": None, "diploma": None, "perfil": None, "beca": None}
+    if os.path.isdir(student_dir):
+        for fname in os.listdir(student_dir):
+            base, _ = os.path.splitext(fname)
+            base_lower = base.lower()
+            if base_lower in fotos and fotos[base_lower] is None:
+                fotos[base_lower] = f"/uploads/estudiantes/{estudiante_id}/{fname}"
+    return fotos
+
+
+# ── BECAS ──────────────────────────────────────────────────────────────────────
+
+class BecaUpsertIn(BaseModel):
+    tipo_beca_id: int
+    porcentaje_real: Optional[float] = None
+
+
+class BecaMKTIn(BaseModel):
+    condicion: str
+    carrera_id: Optional[int] = None
+    periodo_academico_id: Optional[int] = None
+    documento_url: Optional[str] = None
+    documento_pendiente: bool = False
+    observacion: Optional[str] = None
+
+
+class BecaDocumentoIn(BaseModel):
+    documento_url: Optional[str] = None
+    documento_pendiente: Optional[bool] = None
+    observacion: Optional[str] = None
+
+
+@router.get("/{estudiante_id}/beca-activa")
+def get_beca_activa(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
+) -> dict | None:
+    row = db.execute(text("""
+        SELECT be.id, be.estudiante_id, be.tipo_beca_id, tb.nombre AS tipo_beca_nombre,
+               tb.codigo AS tipo_beca_codigo,
+               COALESCE(
+                   be.condicion,
+                   CASE tb.codigo
+                       WHEN 'SOCIAL_GOBIERNO' THEN 'BECADO'
+                       WHEN 'INSTITUCIONAL' THEN 'BECADO_INSTITUCIONAL'
+                       ELSE 'BECADO'
+                   END
+               ) AS condicion,
+               COALESCE(be.porcentaje_real, tb.porcentaje_descuento, 0) AS porcentaje_real,
+               be.carrera_id, c.nombre AS carrera_nombre,
+               be.periodo_academico_id, pa.nombre AS periodo_nombre,
+               be.documento_url, be.documento_pendiente, be.observacion,
+               be.version, be.activo, be.creado_en
+        FROM sgetecba.becas_estudiante be
+        JOIN sgetecba.tipos_beca tb ON tb.id = be.tipo_beca_id
+        LEFT JOIN sgetecba.carreras c ON c.id = be.carrera_id
+        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = be.periodo_academico_id
+        WHERE be.estudiante_id = :eid AND be.activo = true AND be.eliminado_en IS NULL
+        ORDER BY be.creado_en DESC LIMIT 1
+    """), {"eid": estudiante_id}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sin beca activa.")
+    return dict(row)
+
+
+@router.post("/{estudiante_id}/beca", status_code=status.HTTP_201_CREATED)
+def registrar_beca_marketing(
+    estudiante_id: int,
+    payload: BecaMKTIn,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> dict:
+    """Marketing registra la condición de becado y adjunta el documento de respaldo."""
+    est = get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
+    if not est:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    condicion = payload.condicion.strip().upper()
+    if condicion not in {"BECADO", "BECADO_INSTITUCIONAL"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La condición debe ser BECADO o BECADO_INSTITUCIONAL.",
+        )
+    aplicada = db.execute(
+        text("""
+            SELECT 1
+            FROM sgetecba.beca_aplicaciones ba
+            JOIN sgetecba.becas_estudiante be ON be.id = ba.beca_id
+            WHERE be.estudiante_id = :eid AND be.activo = true AND be.eliminado_en IS NULL
+            LIMIT 1
+        """),
+        {"eid": estudiante_id},
+    ).first()
+    if aplicada:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="La beca ya tiene cobertura aplicada en un plan. Para cambiarla, cargá una nueva carta desde Caja.",
+        )
+    codigo_tipo = "SOCIAL_GOBIERNO" if condicion == "BECADO" else "INSTITUCIONAL"
+    tipo = db.execute(
+        text("SELECT id, nombre FROM sgetecba.tipos_beca WHERE codigo = :codigo AND activo = true LIMIT 1"),
+        {"codigo": codigo_tipo},
+    ).first()
+    if not tipo:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No está configurado el tipo de beca. Ejecutá la actualización de la base de datos.",
+        )
+
+    # Una sola condición activa por estudiante. Las becas anteriores se conservan
+    # como historial, pero dejan de estar activas.
+    db.execute(
+        text("""
+            UPDATE sgetecba.becas_estudiante
+            SET activo = false, actualizado_en = NOW()
+            WHERE estudiante_id = :eid AND activo = true AND eliminado_en IS NULL
+        """),
+        {"eid": estudiante_id},
+    )
+
+    documento_pendiente = bool(payload.documento_pendiente or not payload.documento_url)
+    beca_id = db.execute(
+        text("""
+            INSERT INTO sgetecba.becas_estudiante
+                (estudiante_id, tipo_beca_id, porcentaje_real, activo, condicion,
+                 carrera_id, periodo_academico_id, documento_url, documento_pendiente,
+                 observacion, registrado_por_id, version, creado_en, actualizado_en)
+            VALUES
+                (:eid, :tipo_id, 0, true, :condicion,
+                 :carrera_id, :periodo_id, :documento_url, :documento_pendiente,
+                 :observacion, :registrado_por, 1, NOW(), NOW())
+            RETURNING id
+        """),
+        {
+            "eid": estudiante_id,
+            "tipo_id": tipo[0],
+            "condicion": condicion,
+            "carrera_id": payload.carrera_id,
+            "periodo_id": payload.periodo_academico_id,
+            "documento_url": payload.documento_url,
+            "documento_pendiente": documento_pendiente,
+            "observacion": payload.observacion,
+            "registrado_por": current_user["user_id"],
+        },
+    ).scalar_one()
+    db.commit()
+    return get_beca_activa(estudiante_id, db=db)
+
+
+@router.patch("/{estudiante_id}/beca/{beca_id}")
+def actualizar_beca_documento(
+    estudiante_id: int,
+    beca_id: int,
+    payload: BecaDocumentoIn,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES, ROLE_ADMIN_CAJERA, ROLE_DIRECCION)),
+) -> dict:
+    """Adjunta o reemplaza el documento de una beca existente."""
+    beca = db.execute(
+        text("""
+            SELECT id, documento_url
+            FROM sgetecba.becas_estudiante
+            WHERE id = :id AND estudiante_id = :eid AND eliminado_en IS NULL
+        """),
+        {"id": beca_id, "eid": estudiante_id},
+    ).mappings().first()
+    if not beca:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Beca no encontrada.")
+
+    updates = []
+    params: dict = {"id": beca_id, "eid": estudiante_id}
+    if payload.documento_url is not None:
+        updates.append("documento_url = :documento_url")
+        params["documento_url"] = payload.documento_url
+        updates.append("documento_pendiente = false")
+        updates.append("version = version + 1")
+    if payload.documento_pendiente is not None:
+        updates.append("documento_pendiente = :documento_pendiente")
+        params["documento_pendiente"] = payload.documento_pendiente
+    if payload.observacion is not None:
+        updates.append("observacion = :observacion")
+        params["observacion"] = payload.observacion
+    if not updates:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sin campos para actualizar.")
+
+    updates.append("actualizado_en = NOW()")
+    db.execute(
+        text(f"""
+            UPDATE sgetecba.becas_estudiante
+            SET {", ".join(updates)}
+            WHERE id = :id AND estudiante_id = :eid AND eliminado_en IS NULL
+        """),
+        params,
+    )
+    db.commit()
+    return get_beca_activa(estudiante_id, db=db)
+
+
+@router.put("/{estudiante_id}/beca-activa", status_code=status.HTTP_200_OK)
+def upsert_beca_activa(
+    estudiante_id: int,
+    payload: BecaUpsertIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> dict:
+    # Verificar que el tipo_beca existe
+    tb = db.execute(text("SELECT id, nombre, porcentaje_descuento FROM sgetecba.tipos_beca WHERE id = :id AND activo = true"), {"id": payload.tipo_beca_id}).first()
+    if not tb:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tipo de beca inválido.")
+
+    aplicada = db.execute(
+        text("""
+            SELECT 1
+            FROM sgetecba.beca_aplicaciones ba
+            JOIN sgetecba.becas_estudiante be ON be.id = ba.beca_id
+            WHERE be.estudiante_id = :eid AND be.activo = true AND be.eliminado_en IS NULL
+            LIMIT 1
+        """),
+        {"eid": estudiante_id},
+    ).first()
+    if aplicada:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="La beca ya tiene cobertura aplicada en un plan. Para cambiarla, cargá una nueva carta desde Caja.",
+        )
+
+    # Desactivar becas anteriores
+    db.execute(text("UPDATE sgetecba.becas_estudiante SET activo = false, eliminado_en = NOW() WHERE estudiante_id = :eid AND activo = true AND eliminado_en IS NULL"), {"eid": estudiante_id})
+
+    porcentaje = payload.porcentaje_real if payload.porcentaje_real is not None else float(tb[2])
+
+    row = db.execute(text("""
+        INSERT INTO sgetecba.becas_estudiante (estudiante_id, tipo_beca_id, porcentaje_real, activo, creado_en, actualizado_en)
+        VALUES (:eid, :tipo_beca_id, :porcentaje, true, NOW(), NOW())
+        RETURNING id
+    """), {"eid": estudiante_id, "tipo_beca_id": payload.tipo_beca_id, "porcentaje": porcentaje}).scalar_one()
+    db.commit()
+    return {"id": row, "tipo_beca_id": payload.tipo_beca_id, "tipo_beca_nombre": tb[1], "porcentaje_real": porcentaje}
+
+
+@router.delete("/{estudiante_id}/beca-activa", status_code=status.HTTP_204_NO_CONTENT)
+def delete_beca_activa(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> None:
+    aplicada = db.execute(
+        text("""
+            SELECT 1
+            FROM sgetecba.beca_aplicaciones ba
+            JOIN sgetecba.becas_estudiante be ON be.id = ba.beca_id
+            WHERE be.estudiante_id = :eid AND be.activo = true AND be.eliminado_en IS NULL
+            LIMIT 1
+        """),
+        {"eid": estudiante_id},
+    ).first()
+    if aplicada:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="La beca ya tiene cobertura aplicada en un plan y no puede eliminarse. Cargá una nueva carta desde Caja.",
+        )
+    db.execute(text("UPDATE sgetecba.becas_estudiante SET activo = false, eliminado_en = NOW() WHERE estudiante_id = :eid AND activo = true AND eliminado_en IS NULL"), {"eid": estudiante_id})
+    db.commit()
+
+
+@router.get("/{estudiante_id}/horario", response_model=list[dict])
+def horario_estudiante(
+    estudiante_id: int,
+    periodo_academico_id: int = Query(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
+) -> list[dict]:
+    """Horario del alumno: materias inscriptas en el período + sus bloques horarios."""
+    rows = db.execute(text("""
+        SELECT
+            a.nombre                                        AS asignatura_nombre,
+            c.nombre                                        AS carrera_nombre,
+            t.nombre                                        AS turno_nombre,
+            g.nombre                                        AS grupo_nombre,
+            COALESCE(d.nombres || ' ' || d.apellidos, '')   AS docente_nombre,
+            hc.dia_semana,
+            hc.hora_inicio,
+            hc.hora_fin
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+            AND oa.periodo_academico_id = :periodo_id
+            AND oa.eliminado_en IS NULL
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+        LEFT JOIN sgetecba.asignaciones_docente ad ON ad.oferta_asignatura_id = oa.id
+            AND ad.activo = true AND ad.eliminado_en IS NULL
+        LEFT JOIN sgetecba.docentes d ON d.id = ad.docente_id
+        LEFT JOIN sgetecba.horario_clases hc ON hc.oferta_asignatura_id = oa.id
+            AND hc.activo = true AND hc.eliminado_en IS NULL
+        WHERE i.estudiante_id = :eid
+          AND i.activo = true
+          AND i.eliminado_en IS NULL
+        ORDER BY a.nombre, hc.dia_semana, hc.hora_inicio
+    """), {"eid": estudiante_id, "periodo_id": periodo_academico_id}).mappings().all()
+
+    # Agrupar por materia
+    from collections import defaultdict
+    materias: dict = defaultdict(lambda: {
+        "asignatura_nombre": "", "carrera_nombre": "", "turno_nombre": "",
+        "grupo_nombre": "", "docente_nombre": "", "horarios": []
+    })
+    for r in rows:
+        key = r["asignatura_nombre"]
+        m = materias[key]
+        m["asignatura_nombre"] = r["asignatura_nombre"]
+        m["carrera_nombre"] = r["carrera_nombre"]
+        m["turno_nombre"] = r["turno_nombre"] or ""
+        m["grupo_nombre"] = r["grupo_nombre"] or ""
+        m["docente_nombre"] = r["docente_nombre"] or ""
+        if r["dia_semana"] is not None:
+            m["horarios"].append({
+                "dia_semana": r["dia_semana"],
+                "hora_inicio": str(r["hora_inicio"]),
+                "hora_fin": str(r["hora_fin"]),
+            })
+    return list(materias.values())

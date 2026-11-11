@@ -1,0 +1,398 @@
+from datetime import date
+from math import ceil
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import require_roles
+from app.core.roles import ATTENDANCE_READ_ROLES, ATTENDANCE_WRITE_ROLES
+from app.crud.asistencias_crud import (
+    create_asistencia,
+    delete_asistencia,
+    get_asistencia_by_id,
+    list_estados_asistencia,
+    update_asistencia,
+)
+from app.schemas.asistencias import AsistenciaCreate, AsistenciaDetailRead, AsistenciaUpdate, EstadoAsistenciaRead
+from app.schemas.common import AsistenciaRead, PageMeta, PaginatedResponse
+from app.services.asistencias_pdf import generar_pdf_asistencias
+from app.services.planilla_libro import generar_planilla_libro, generar_historial_libro
+
+router = APIRouter()
+
+_ROLES_LECTURA   = ATTENDANCE_READ_ROLES
+_ROLES_ESCRITURA = ATTENDANCE_WRITE_ROLES
+
+
+class ReporteAsistenciaAlumno(BaseModel):
+    estudiante_id: int
+    nombre_completo: str
+    cedula_identidad: str | None = None
+    codigo_estudiante: str | None = None
+    carrera_nombre: str | None = None
+    asignatura_nombre: str | None = None
+    total_sesiones: int
+    total_presentes: int
+    total_faltas: int
+    total_licencias: int
+    porcentaje_asistencia: float
+    estado_estudiante: str | None = None
+
+
+@router.get("/estados", response_model=list[EstadoAsistenciaRead])
+def get_estados_asistencia(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> list[EstadoAsistenciaRead]:
+    return list_estados_asistencia(db=db)
+
+
+@router.get("/informe/pdf")
+def informe_pdf_asistencias(
+    fecha_desde: date | None = Query(default=None),
+    fecha_hasta: date | None = Query(default=None),
+    estudiante_id: int | None = Query(default=None),
+    oferta_asignatura_id: int | None = Query(default=None),
+    estudiante_q: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> Response:
+    pdf_bytes = generar_pdf_asistencias(
+        db=db,
+        fecha_desde=fecha_desde,
+        fecha_hasta=fecha_hasta,
+        estudiante_id=estudiante_id,
+        oferta_asignatura_id=oferta_asignatura_id,
+        estudiante_q=estudiante_q,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "inline; filename=informe_asistencias.pdf"},
+    )
+
+
+@router.get("/planilla-libro/pdf")
+def planilla_libro_pdf(
+    oferta_asignatura_id: int = Query(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> Response:
+    """
+    PDF tipo libro de asistencia imprimible — todas las sesiones de la oferta
+    con celdas vacías para llenar a mano. Se imprime al inicio del período.
+    """
+    pdf_bytes = generar_planilla_libro(db=db, oferta_asignatura_id=oferta_asignatura_id)
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="Oferta no encontrada o sin sesiones.")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "inline; filename=planilla_asistencia.pdf"},
+    )
+
+
+@router.get("/historial-libro/pdf")
+def historial_libro_pdf(
+    oferta_asignatura_id: int = Query(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> Response:
+    """
+    PDF tipo libro de asistencia con datos reales — solo sesiones cerradas.
+    Muestra A/F/L/T con colores por celda.
+    """
+    pdf_bytes = generar_historial_libro(db=db, oferta_asignatura_id=oferta_asignatura_id)
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="Oferta no encontrada o sin sesiones cerradas.")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "inline; filename=historial_asistencia.pdf"},
+    )
+
+
+@router.get("/reporte", response_model=PaginatedResponse[ReporteAsistenciaAlumno])
+def reporte_asistencias(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    carrera_id: int | None = Query(default=None),
+    oferta_asignatura_id: int | None = Query(default=None),
+    periodo_academico_id: int | None = Query(default=None),
+    solo_en_riesgo: bool = Query(default=False),
+    umbral_riesgo: float = Query(default=75.0, ge=0, le=100),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> PaginatedResponse[ReporteAsistenciaAlumno]:
+    filtros_oferta = ["oa.eliminado_en IS NULL"]
+    params: dict = {}
+
+    if carrera_id:
+        filtros_oferta.append("oa.carrera_id = :carrera_id")
+        params["carrera_id"] = carrera_id
+    if oferta_asignatura_id:
+        filtros_oferta.append("oa.id = :oferta_asignatura_id")
+        params["oferta_asignatura_id"] = oferta_asignatura_id
+    if periodo_academico_id:
+        filtros_oferta.append("oa.periodo_academico_id = :periodo_academico_id")
+        params["periodo_academico_id"] = periodo_academico_id
+
+    where_oferta = " AND ".join(filtros_oferta)
+
+    having = ""
+    if solo_en_riesgo:
+        params["umbral"] = umbral_riesgo
+        having = """
+            HAVING ROUND(
+                COUNT(CASE WHEN ea.cuenta_como_falta = false AND da.id IS NOT NULL THEN 1 END)::numeric
+                * 100.0 / NULLIF(COUNT(DISTINCT sa.id), 0), 1
+            ) < :umbral OR COUNT(DISTINCT sa.id) = 0
+        """
+
+    base_from = f"""
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.estudiantes e ON e.id = i.estudiante_id AND e.eliminado_en IS NULL
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id AND {where_oferta}
+        JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        LEFT JOIN sgetecba.sesiones_asistencia sa ON sa.oferta_asignatura_id = oa.id
+            AND sa.eliminado_en IS NULL AND sa.estado_sesion != 'CANCELADA'
+        LEFT JOIN sgetecba.detalle_asistencia da ON da.sesion_asistencia_id = sa.id
+            AND da.estudiante_id = e.id AND da.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+        WHERE i.eliminado_en IS NULL AND i.activo = true
+        GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+                 c.nombre, asig.nombre, ee.nombre
+        {having}
+    """
+
+    total = db.execute(
+        text(f"SELECT COUNT(*) FROM (SELECT e.id {base_from}) sub"),
+        params,
+    ).scalar() or 0
+    total_pages = ceil(total / page_size) if total else 0
+
+    params["offset"] = (page - 1) * page_size
+    params["limit"] = page_size
+
+    rows = db.execute(text(f"""
+        SELECT
+            e.id                                                                    AS estudiante_id,
+            e.nombre_completo,
+            e.cedula_identidad,
+            e.codigo_estudiante,
+            c.nombre                                                                AS carrera_nombre,
+            asig.nombre                                                             AS asignatura_nombre,
+            COUNT(DISTINCT sa.id)                                                   AS total_sesiones,
+            COUNT(CASE WHEN ea.cuenta_como_falta = false AND da.id IS NOT NULL THEN 1 END) AS total_presentes,
+            COUNT(CASE WHEN ea.cuenta_como_falta = true THEN 1 END)                AS total_faltas,
+            COUNT(CASE WHEN ea.codigo = 'LICENCIA' THEN 1 END)                     AS total_licencias,
+            ROUND(
+                COUNT(CASE WHEN ea.cuenta_como_falta = false AND da.id IS NOT NULL THEN 1 END)::numeric
+                * 100.0 / NULLIF(COUNT(DISTINCT sa.id), 0), 1
+            )                                                                       AS porcentaje_asistencia,
+            ee.nombre                                                               AS estado_estudiante
+        {base_from}
+        ORDER BY e.nombre_completo
+        OFFSET :offset LIMIT :limit
+    """), params).mappings().all()
+
+    return PaginatedResponse(
+        items=[
+            ReporteAsistenciaAlumno(
+                estudiante_id=int(r["estudiante_id"]),
+                nombre_completo=r["nombre_completo"] or "",
+                cedula_identidad=r.get("cedula_identidad"),
+                codigo_estudiante=r.get("codigo_estudiante"),
+                carrera_nombre=r.get("carrera_nombre"),
+                asignatura_nombre=r.get("asignatura_nombre"),
+                total_sesiones=int(r["total_sesiones"] or 0),
+                total_presentes=int(r["total_presentes"] or 0),
+                total_faltas=int(r["total_faltas"] or 0),
+                total_licencias=int(r["total_licencias"] or 0),
+                porcentaje_asistencia=float(r["porcentaje_asistencia"] or 0),
+                estado_estudiante=r.get("estado_estudiante"),
+            )
+            for r in rows
+        ],
+        meta=PageMeta(page=page, page_size=page_size, total=total, total_pages=total_pages),
+    )
+
+
+@router.get("", response_model=PaginatedResponse[AsistenciaRead])
+def get_asistencias(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    fecha_desde: date | None = Query(default=None),
+    fecha_hasta: date | None = Query(default=None),
+    oferta_asignatura_id: int | None = Query(default=None),
+    sesion_asistencia_id: int | None = Query(default=None, description="Filtrar por sesión específica"),
+    estudiante_id: int | None = Query(default=None),
+    estudiante_q: str | None = Query(default=None, description="Buscar por nombre o CI del estudiante"),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> PaginatedResponse[AsistenciaRead]:
+    filters = [
+        "da.eliminado_en IS NULL",
+        "sa.eliminado_en IS NULL",
+        "oa.eliminado_en IS NULL",
+        "e.eliminado_en IS NULL",
+    ]
+    params: dict = {}
+
+    if fecha_desde:
+        filters.append("sa.fecha_clase >= :fecha_desde")
+        params["fecha_desde"] = fecha_desde
+    if fecha_hasta:
+        filters.append("sa.fecha_clase <= :fecha_hasta")
+        params["fecha_hasta"] = fecha_hasta
+    if oferta_asignatura_id:
+        filters.append("sa.oferta_asignatura_id = :oferta_asignatura_id")
+        params["oferta_asignatura_id"] = oferta_asignatura_id
+    if sesion_asistencia_id:
+        filters.append("da.sesion_asistencia_id = :sesion_asistencia_id")
+        params["sesion_asistencia_id"] = sesion_asistencia_id
+    if estudiante_id:
+        filters.append("da.estudiante_id = :estudiante_id")
+        params["estudiante_id"] = estudiante_id
+    if estudiante_q and estudiante_q.strip():
+        filters.append(
+            "(LOWER(e.nombre_completo) LIKE LOWER(:estudiante_q)"
+            " OR LOWER(e.cedula_identidad) LIKE LOWER(:estudiante_q))"
+        )
+        params["estudiante_q"] = f"%{estudiante_q.strip()}%"
+
+    where = " AND ".join(filters)
+
+    total = db.execute(
+        text(f"""
+            SELECT COUNT(1)
+            FROM sgetecba.detalle_asistencia da
+            JOIN sgetecba.sesiones_asistencia sa ON sa.id = da.sesion_asistencia_id
+                AND sa.eliminado_en IS NULL
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
+                AND oa.eliminado_en IS NULL
+            JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id
+                AND e.eliminado_en IS NULL
+            WHERE {where}
+        """),
+        params,
+    ).scalar_one()
+
+    total_pages = ceil(total / page_size) if total else 0
+
+    rows = db.execute(
+        text(f"""
+            SELECT
+                da.id,
+                sa.fecha_clase                          AS fecha,
+                da.estudiante_id,
+                COALESCE(e.nombre_completo, '')         AS estudiante_nombre,
+                COALESCE(e.codigo_estudiante, '')       AS codigo_estudiante,
+                COALESCE(asig.nombre, '')               AS asignatura_nombre,
+                da.estado_asistencia_id,
+                ea.nombre                               AS estado_asistencia,
+                da.observacion,
+                NULL::text                              AS estado_estudiante
+            FROM sgetecba.detalle_asistencia da
+            JOIN sgetecba.sesiones_asistencia sa ON sa.id = da.sesion_asistencia_id
+                AND sa.eliminado_en IS NULL
+            JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id
+                AND e.eliminado_en IS NULL
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
+                AND oa.eliminado_en IS NULL
+            JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+            LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+            WHERE {where}
+            ORDER BY sa.fecha_clase DESC, da.id DESC
+            OFFSET :offset LIMIT :limit
+        """),
+        {**params, "offset": (page - 1) * page_size, "limit": page_size},
+    ).mappings().all()
+
+    return PaginatedResponse(
+        items=[
+            AsistenciaRead(
+                id=row["id"],
+                fecha=row["fecha"],
+                estudiante_id=row["estudiante_id"],
+                estudiante_nombre=row["estudiante_nombre"],
+                codigo_estudiante=row["codigo_estudiante"],
+                asignatura_nombre=row["asignatura_nombre"],
+                estado_asistencia_id=row["estado_asistencia_id"],
+                estado_asistencia=row["estado_asistencia"],
+                observacion=row["observacion"],
+                estado_estudiante=row["estado_estudiante"],
+            )
+            for row in rows
+        ],
+        meta=PageMeta(page=page, page_size=page_size, total=total, total_pages=total_pages),
+    )
+
+
+@router.post("", response_model=Any)
+def registrar_asistencia(
+    data: AsistenciaCreate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_ESCRITURA)),
+):
+    try:
+        result = create_asistencia(db=db, data=data)
+        return result
+    except ValueError as e:
+        return JSONResponse(content={"ok": False, "error": str(e)})
+    except IntegrityError:
+        db.rollback()
+        return JSONResponse(
+            content={"ok": False, "error": "Ya existe un registro de asistencia para este estudiante en esta sesión."}
+        )
+
+
+@router.get("/{asistencia_id}", response_model=AsistenciaDetailRead)
+def get_asistencia(
+    asistencia_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> AsistenciaDetailRead:
+    asistencia = get_asistencia_by_id(db=db, asistencia_id=asistencia_id)
+    if not asistencia:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asistencia no encontrada.")
+    return asistencia
+
+
+@router.put("/{asistencia_id}", response_model=Any)
+def editar_asistencia(
+    asistencia_id: int,
+    data: AsistenciaUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_ESCRITURA)),
+):
+    try:
+        asistencia = update_asistencia(db=db, asistencia_id=asistencia_id, data=data)
+    except IntegrityError:
+        db.rollback()
+        return JSONResponse(
+            content={"ok": False, "error": "Conflicto al actualizar: dato duplicado."}
+        )
+    if not asistencia:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asistencia no encontrada.")
+    return asistencia
+
+
+@router.delete("/{asistencia_id}", status_code=status.HTTP_204_NO_CONTENT)
+def eliminar_asistencia(
+    asistencia_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_ESCRITURA)),
+) -> Response:
+    eliminado = delete_asistencia(db=db, asistencia_id=asistencia_id)
+    if not eliminado:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asistencia no encontrada.")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -1,0 +1,2869 @@
+from datetime import datetime, date
+import json
+import uuid
+from typing import Any, List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import require_roles
+from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
+from app.crud.estudiantes_crud import _resolve_fotos
+
+router = APIRouter()
+
+CAJERA_ALLOWED_ROLES = (ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS, "ASISTENTE_ACADEMICO", "DIRECCION")
+
+class MateriaInscriptaRead(BaseModel):
+    inscripcion_id: int
+    oferta_asignatura_id: int
+    asignatura_id: int
+    asignatura_codigo: str
+    asignatura_nombre: str
+    nivel_academico_id: Optional[int] = None
+    nivel_nombre: str
+    turno_nombre: str
+    grupo_codigo: str
+    estado_inscripcion: str
+    fecha_inscripcion: Optional[date] = None
+
+class CarreraInscriptaRead(BaseModel):
+    carrera_id: int
+    carrera_nombre: str
+    carrera_codigo: str
+    matriculacion_id: Optional[int] = None
+    total_materias: int
+    materias: List[MateriaInscriptaRead]
+
+class EstudianteInscriptoRead(BaseModel):
+    estudiante_id: int
+    nombre_completo: str
+    cedula_identidad: str
+    codigo_estudiante: str
+    telefono: str
+    correo: str
+    estado_estudiante: str
+    activo: bool
+    foto_perfil_url: Optional[str] = None
+    carrera_asignada_id: Optional[int] = None
+    carrera_asignada_nombre: Optional[str] = None
+    total_carreras: int
+    total_materias: int
+    carreras: List[CarreraInscriptaRead]
+
+class RegistrarCobroPayload(BaseModel):
+    estudiante_id: int
+    carrera_id: int
+    inscripcion_ids: List[int]
+    concepto: str
+    metodo_pago: str  # EFECTIVO, QR, TRANSFERENCIA
+    monto_total: float
+    observacion: Optional[str] = None
+
+class PagoEstudianteCreate(BaseModel):
+    estudiante_id: int
+    matriculacion_id: Optional[int] = None
+    concepto: str
+    descripcion: Optional[str] = None
+    monto: float = Field(gt=0)
+    metodo_pago: str
+    observacion: Optional[str] = None
+    total_plan: Optional[float] = Field(default=None, ge=0)
+
+
+class PagoEstudianteRead(BaseModel):
+    id: int
+    estudiante_id: int
+    matriculacion_id: Optional[int] = None
+    concepto: str
+    descripcion: Optional[str] = None
+    monto: float
+    metodo_pago: str
+    numero_recibo: str
+    fecha_pago: date
+    estado: str
+    observacion: Optional[str] = None
+    total_plan: Optional[float] = None
+    registrado_por_nombre: Optional[str] = None
+
+
+class PlanPagoItemCreate(BaseModel):
+    tipo: str
+    nro_cuota: Optional[int] = None
+    descripcion: str
+    observacion: Optional[str] = None
+    fecha_vencimiento: Optional[date] = None
+    monto: float = Field(ge=0)
+    monto_beca: float = Field(default=0, ge=0)
+    orden: int = 0
+
+
+class PlanPagoCreate(BaseModel):
+    estudiante_id: int
+    matriculacion_id: Optional[int] = None
+    periodo_academico_id: Optional[int] = None
+    carrera_id: Optional[int] = None
+    total_plan: float = Field(ge=0)
+    total_inicial: float = Field(default=0, ge=0)
+    total_colegiatura: float = Field(default=0, ge=0)
+    anticipo_aplicado: float = Field(default=0, ge=0)
+    observacion: Optional[str] = None
+    beca_id: Optional[int] = None
+    beca_documento_url: Optional[str] = None
+    beca_observacion: Optional[str] = None
+    items: List[PlanPagoItemCreate]
+
+
+class PagoPlanItemInput(BaseModel):
+    item_id: int
+    monto: float = Field(gt=0)
+
+
+class PagoPlanItemsPayload(BaseModel):
+    items: List[PagoPlanItemInput] = Field(min_length=1)
+    metodo_pago: str
+    observacion: Optional[str] = None
+
+
+class BecaAplicacionItem(BaseModel):
+    item_id: int
+    monto_beca: float = Field(ge=0)
+
+
+class BecaAplicacionPayload(BaseModel):
+    beca_id: int
+    documento_url: Optional[str] = None
+    observacion: Optional[str] = None
+    items: List[BecaAplicacionItem] = Field(min_length=1)
+
+
+class EstudiantePorCobrarRead(BaseModel):
+    estudiante_id: int
+    nombre_completo: str
+    cedula_identidad: str
+    codigo_estudiante: str
+    estado_estudiante: str
+    carrera_id: Optional[int] = None
+    carrera_nombre: Optional[str] = None
+    registrado_por_nombre: Optional[str] = None
+    total_pagado: float = 0
+    ultimo_pago: Optional[date] = None
+    cantidad_pagos: int = 0
+
+
+class ComprobanteCobroResponse(BaseModel):
+    ok: bool
+    numero_comprobante: str
+    fecha_emision: str
+    estudiante_nombre: str
+    cedula_identidad: str
+    carrera_nombre: str
+    concepto: str
+    metodo_pago: str
+    monto_total: float
+    total_materias_cobradas: int
+    mensaje: str
+
+
+class ConceptoOtroIngresoRead(BaseModel):
+    id: int
+    codigo: str
+    nombre: str
+    monto_default: float
+    carreras_aplicables: Optional[str] = "Todas las carreras"
+    descripcion: Optional[str] = None
+    activo: bool = True
+
+
+class ConceptoOtroIngresoCreate(BaseModel):
+    codigo: str
+    nombre: str
+    monto_default: float = Field(gt=0)
+    carreras_aplicables: Optional[str] = "Todas las carreras"
+    descripcion: Optional[str] = None
+
+
+class AgregarCargoPlanPayload(BaseModel):
+    concepto_id: Optional[int] = None
+    descripcion: str = Field(min_length=2)
+    monto: float = Field(gt=0)
+    tipo: str = "OTRO_INGRESO"
+    observacion: Optional[str] = None
+    cobrar_inmediato: bool = False
+    monto_a_cobrar: Optional[float] = None
+    metodo_pago: Optional[str] = "EFECTIVO"
+
+
+@router.get("/dashboard")
+def dashboard_caja(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Indicadores de Caja: preinscriptos, inscriptos y planes por carrera."""
+    conteos = db.execute(
+        text("""
+            SELECT
+                COUNT(*) FILTER (WHERE ee.codigo = 'PREINSCRITO') AS preinscritos,
+                COUNT(*) FILTER (WHERE ee.codigo = 'INSCRITO') AS inscritos,
+                COUNT(*) FILTER (
+                    WHERE ee.codigo = 'INSCRITO'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM sgetecba.planes_pago_estudiante p
+                          WHERE p.estudiante_id = e.id AND p.eliminado_en IS NULL
+                      )
+                ) AS inscritos_con_plan
+            FROM sgetecba.estudiantes e
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE e.eliminado_en IS NULL
+        """),
+    ).mappings().first()
+
+    becados = db.execute(
+        text("""
+            SELECT COUNT(DISTINCT be.estudiante_id)
+            FROM sgetecba.becas_estudiante be
+            JOIN sgetecba.estudiantes e ON e.id = be.estudiante_id AND e.eliminado_en IS NULL
+            WHERE be.activo = true AND be.eliminado_en IS NULL
+        """),
+    ).scalar() or 0
+
+    totales = db.execute(
+        text("""
+            SELECT
+                COUNT(p.id) AS planes,
+                COALESCE(SUM(p.total_plan), 0) AS total_plan,
+                COALESCE(SUM(p.total_pagado), 0) AS total_pagado,
+                COALESCE(SUM(p.saldo), 0) AS saldo
+            FROM sgetecba.planes_pago_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE p.eliminado_en IS NULL AND ee.codigo = 'INSCRITO'
+        """),
+    ).mappings().first()
+
+    carreras_rows = db.execute(
+        text("""
+            SELECT
+                COALESCE(c.id, 0) AS carrera_id,
+                COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+                COUNT(DISTINCT p.estudiante_id) AS estudiantes_con_plan,
+                COUNT(p.id) AS planes,
+                COALESCE(SUM(p.total_plan), 0) AS total_plan,
+                COALESCE(SUM(p.total_pagado), 0) AS total_pagado,
+                COALESCE(SUM(p.saldo), 0) AS saldo
+            FROM sgetecba.planes_pago_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+            WHERE p.eliminado_en IS NULL AND ee.codigo = 'INSCRITO'
+            GROUP BY c.id, c.nombre
+            ORDER BY estudiantes_con_plan DESC, carrera_nombre
+        """),
+    ).mappings().all()
+
+    detalle_rows = db.execute(
+        text("""
+            SELECT
+                e.id AS estudiante_id,
+                e.nombre_completo,
+                COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+                COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+                COALESCE(p.carrera_id, e.carrera_id) AS carrera_id,
+                COALESCE(pc.nombre, ec.nombre, 'Sin carrera') AS carrera_nombre,
+                COALESCE(b.condicion, 'REGULAR') AS condicion,
+                b.id AS beca_id,
+                p.id AS plan_id,
+                COALESCE(p.total_plan, 0) AS total_plan,
+                COALESCE(p.total_beca, 0) AS total_beca,
+                COALESCE(p.total_pagado, 0) AS total_pagado,
+                COALESCE(p.saldo, 0) AS saldo,
+                p.estado AS estado_plan
+            FROM sgetecba.estudiantes e
+            JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            LEFT JOIN LATERAL (
+                SELECT be.id, be.condicion
+                FROM sgetecba.becas_estudiante be
+                WHERE be.estudiante_id = e.id
+                  AND be.activo = true
+                  AND be.eliminado_en IS NULL
+                ORDER BY be.id DESC
+                LIMIT 1
+            ) b ON TRUE
+            LEFT JOIN sgetecba.planes_pago_estudiante p
+                ON p.estudiante_id = e.id AND p.eliminado_en IS NULL
+            LEFT JOIN sgetecba.carreras pc ON pc.id = p.carrera_id
+            LEFT JOIN sgetecba.carreras ec ON ec.id = e.carrera_id
+            WHERE e.eliminado_en IS NULL AND ee.codigo = 'INSCRITO'
+            ORDER BY e.nombre_completo, p.id
+        """),
+    ).mappings().all()
+
+    estudiantes_detalle = [
+        {
+            "estudiante_id": int(r["estudiante_id"]),
+            "nombre_completo": r["nombre_completo"],
+            "cedula_identidad": r["cedula_identidad"],
+            "codigo_estudiante": r["codigo_estudiante"],
+            "carrera_id": int(r["carrera_id"]) if r["carrera_id"] is not None else None,
+            "carrera_nombre": r["carrera_nombre"] or "Sin carrera",
+            "condicion": r["condicion"] or "REGULAR",
+            "beca_id": int(r["beca_id"]) if r["beca_id"] is not None else None,
+            "plan_id": int(r["plan_id"]) if r["plan_id"] is not None else None,
+            "total_plan": float(r["total_plan"] or 0),
+            "total_beca": float(r["total_beca"] or 0),
+            "total_pagado": float(r["total_pagado"] or 0),
+            "saldo": float(r["saldo"] or 0),
+            "estado_plan": r["estado_plan"],
+        }
+        for r in detalle_rows
+    ]
+
+    regulares = {r["estudiante_id"] for r in estudiantes_detalle if r["condicion"] == "REGULAR"}
+    becados_social = {r["estudiante_id"] for r in estudiantes_detalle if r["condicion"] == "BECADO"}
+    becados_institucional = {
+        r["estudiante_id"] for r in estudiantes_detalle if r["condicion"] == "BECADO_INSTITUCIONAL"
+    }
+
+    # Estadísticas de cobros agrupados por usuario (Admin Cajera vs Cajas / Operadores)
+    cajeros_resumen_rows = db.execute(
+        text("""
+            SELECT 
+                COALESCE(u.id, 0) AS usuario_id,
+                COALESCE(u.nombre_completo, u.nombre_usuario, 'Sin registrar') AS nombre_cajero,
+                COALESCE(u.nombre_usuario, 'cajas') AS usuario_login,
+                COALESCE(r.codigo, 'OTRO') AS rol_codigo,
+                COALESCE(r.nombre, 'Sin rol') AS rol_nombre,
+                COUNT(p.id) AS total_cobros,
+                COALESCE(SUM(p.monto), 0) AS total_recaudado,
+                MAX(p.fecha_pago) AS ultimo_cobro_fecha,
+                MAX(p.creado_en) AS ultimo_cobro_hora
+            FROM sgetecba.pagos_estudiante p
+            LEFT JOIN sgetecba.usuarios u ON u.id = p.registrado_por_id
+            LEFT JOIN sgetecba.usuario_roles ur ON ur.usuario_id = u.id
+            LEFT JOIN sgetecba.roles r ON r.id = ur.rol_id
+            WHERE p.eliminado_en IS NULL
+            GROUP BY u.id, u.nombre_completo, u.nombre_usuario, r.codigo, r.nombre
+            ORDER BY total_recaudado DESC
+        """),
+    ).mappings().all()
+
+    cajeros_resumen = [
+        {
+            "usuario_id": int(r["usuario_id"]),
+            "nombre_cajero": r["nombre_cajero"],
+            "usuario_login": r["usuario_login"],
+            "rol_codigo": r["rol_codigo"],
+            "rol_nombre": r["rol_nombre"],
+            "total_cobros": int(r["total_cobros"] or 0),
+            "total_recaudado": float(r["total_recaudado"] or 0),
+            "ultimo_cobro": _fmt_fecha(r.get("ultimo_cobro_fecha")),
+        }
+        for r in cajeros_resumen_rows
+    ]
+
+    # Últimos cobros con el usuario que lo registró
+    ultimos_cobros_rows = db.execute(
+        text("""
+            SELECT 
+                p.id,
+                p.fecha_pago,
+                p.creado_en,
+                p.descripcion,
+                p.concepto,
+                p.monto,
+                p.metodo_pago,
+                p.numero_recibo,
+                p.grupo_comprobante,
+                e.nombre_completo AS estudiante_nombre,
+                e.cedula_identidad AS estudiante_ci,
+                COALESCE(u.nombre_completo, u.nombre_usuario, 'Sin registrar') AS registrado_por,
+                COALESCE(r.codigo, 'OTRO') AS rol_codigo,
+                COALESCE(r.nombre, 'Sin rol') AS rol_nombre
+            FROM sgetecba.pagos_estudiante p
+            LEFT JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = p.registrado_por_id
+            LEFT JOIN sgetecba.usuario_roles ur ON ur.usuario_id = u.id
+            LEFT JOIN sgetecba.roles r ON r.id = ur.rol_id
+            WHERE p.eliminado_en IS NULL
+            ORDER BY p.creado_en DESC, p.id DESC
+            LIMIT 15
+        """),
+    ).mappings().all()
+
+    ultimos_cobros = [
+        {
+            "id": int(r["id"]),
+            "fecha": _fmt_fecha(r.get("fecha_pago")),
+            "hora": _fmt_hora(r.get("creado_en")),
+            "descripcion": r["descripcion"] or "Cobro",
+            "concepto": r["concepto"] or "CUOTA",
+            "monto": float(r["monto"] or 0),
+            "metodo_pago": r["metodo_pago"] or "EFECTIVO",
+            "numero_recibo": r["numero_recibo"] or "—",
+            "grupo_comprobante": r["grupo_comprobante"] or "—",
+            "estudiante_nombre": r["estudiante_nombre"] or "Estudiante",
+            "estudiante_ci": r["estudiante_ci"] or "—",
+            "registrado_por": r["registrado_por"],
+            "rol_codigo": r["rol_codigo"],
+            "rol_nombre": r["rol_nombre"],
+        }
+        for r in ultimos_cobros_rows
+    ]
+
+    return {
+        "preinscritos": int(conteos["preinscritos"] or 0) if conteos else 0,
+        "inscritos": int(conteos["inscritos"] or 0) if conteos else 0,
+        "inscritos_con_plan": int(conteos["inscritos_con_plan"] or 0) if conteos else 0,
+        "becados": int(becados or 0),
+        "planes": int(totales["planes"] or 0) if totales else 0,
+        "total_plan": float(totales["total_plan"] or 0) if totales else 0.0,
+        "total_pagado": float(totales["total_pagado"] or 0) if totales else 0.0,
+        "saldo": float(totales["saldo"] or 0) if totales else 0.0,
+        "composicion": {
+            "regulares": len(regulares),
+            "becados_social": len(becados_social),
+            "becados_institucional": len(becados_institucional),
+            "total": len(regulares | becados_social | becados_institucional),
+        },
+        "cajeros_resumen": cajeros_resumen,
+        "ultimos_cobros": ultimos_cobros,
+        "estudiantes_detalle": estudiantes_detalle,
+        "carreras": [
+            {
+                "carrera_id": int(r["carrera_id"]),
+                "carrera_nombre": r["carrera_nombre"] or "Sin carrera",
+                "estudiantes_con_plan": int(r["estudiantes_con_plan"] or 0),
+                "planes": int(r["planes"] or 0),
+                "total_plan": float(r["total_plan"] or 0),
+                "total_pagado": float(r["total_pagado"] or 0),
+                "saldo": float(r["saldo"] or 0),
+            }
+            for r in carreras_rows
+        ],
+    }
+
+
+@router.get("/estudiantes-inscriptos", response_model=List[EstudianteInscriptoRead])
+def get_estudiantes_inscriptos(
+    search: Optional[str] = Query(default=None, description="Búsqueda por nombre o CI"),
+    carrera_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> List[EstudianteInscriptoRead]:
+    where_conditions = ["e.eliminado_en IS NULL", "i.eliminado_en IS NULL"]
+    params: dict[str, Any] = {}
+
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        where_conditions.append("""(
+            LOWER(e.nombre_completo) LIKE LOWER(:term)
+            OR LOWER(e.nombres) LIKE LOWER(:term)
+            OR LOWER(COALESCE(e.apellido_paterno, '')) LIKE LOWER(:term)
+            OR LOWER(COALESCE(e.apellido_materno, '')) LIKE LOWER(:term)
+            OR e.cedula_identidad LIKE :term
+            OR LOWER(COALESCE(e.codigo_estudiante, '')) LIKE LOWER(:term)
+        )""")
+        params["term"] = term
+
+    if carrera_id is not None:
+        where_conditions.append("oa.carrera_id = :carrera_id")
+        params["carrera_id"] = carrera_id
+
+    where_sql = " AND ".join(where_conditions)
+
+    sql = text(f"""
+        SELECT 
+            e.id AS estudiante_id,
+            e.nombre_completo,
+            COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+            COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+            COALESCE(e.phone, '') AS telefono,
+            COALESCE(e.correo::text, '') AS correo,
+            e.activo,
+            COALESCE(ee.nombre, 'Regular') AS estado_estudiante,
+            e.carrera_id AS carrera_asignada_id,
+            ca.nombre AS carrera_asignada_nombre,
+            COALESCE(c.id, 0) AS carrera_id,
+            COALESCE(c.nombre, 'Carrera General') AS carrera_nombre,
+            COALESCE(c.codigo, 'GEN') AS carrera_codigo,
+            i.id AS inscripcion_id,
+            i.matriculacion_id,
+            oa.id AS oferta_asignatura_id,
+            asig.id AS asignatura_id,
+            COALESCE(asig.codigo, '') AS asignatura_codigo,
+            asig.nombre AS asignatura_nombre,
+            oa.nivel_academico_id,
+            COALESCE(na.nombre, 'Nivel ' || CAST(oa.nivel_academico_id AS TEXT)) AS nivel_nombre,
+            COALESCE(t.nombre, 'Sin turno') AS turno_nombre,
+            COALESCE(g.codigo, 'A') AS grupo_codigo,
+            COALESCE(ei.nombre, 'Activa') AS estado_inscripcion,
+            i.fecha_inscripcion
+        FROM sgetecba.estudiantes e
+        JOIN sgetecba.inscripciones i ON i.estudiante_id = e.id
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+        JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.carreras ca ON ca.id = e.carrera_id
+        LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+        LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        WHERE {where_sql}
+        ORDER BY e.nombre_completo, c.nombre, asig.nombre
+    """)
+
+    rows = db.execute(sql, params).mappings().all()
+
+    # Agrupar jerárquicamente: Estudiante -> Carreras -> Materias
+    students_map: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        eid = r["estudiante_id"]
+        if eid not in students_map:
+            students_map[eid] = {
+                "estudiante_id": eid,
+                "nombre_completo": r["nombre_completo"],
+                "cedula_identidad": r["cedula_identidad"],
+                "codigo_estudiante": r["codigo_estudiante"],
+                "telefono": r["telefono"],
+                "correo": r["correo"],
+                "estado_estudiante": r["estado_estudiante"],
+                "activo": bool(r["activo"]),
+                "foto_perfil_url": _resolve_fotos(eid)[0],
+                "carrera_asignada_id": r["carrera_asignada_id"],
+                "carrera_asignada_nombre": r["carrera_asignada_nombre"],
+                "carreras_dict": {},
+            }
+
+        cid = r["carrera_id"]
+        if cid not in students_map[eid]["carreras_dict"]:
+            students_map[eid]["carreras_dict"][cid] = {
+                "carrera_id": cid,
+                "carrera_nombre": r["carrera_nombre"],
+                "carrera_codigo": r["carrera_codigo"],
+                "matriculacion_id": r["matriculacion_id"],
+                "materias": [],
+            }
+
+        students_map[eid]["carreras_dict"][cid]["materias"].append(
+            MateriaInscriptaRead(
+                inscripcion_id=r["inscripcion_id"],
+                oferta_asignatura_id=r["oferta_asignatura_id"],
+                asignatura_id=r["asignatura_id"],
+                asignatura_codigo=r["asignatura_codigo"],
+                asignatura_nombre=r["asignatura_nombre"],
+                nivel_academico_id=r["nivel_academico_id"],
+                nivel_nombre=r["nivel_nombre"],
+                turno_nombre=r["turno_nombre"],
+                grupo_codigo=r["grupo_codigo"],
+                estado_inscripcion=r["estado_inscripcion"],
+                fecha_inscripcion=r["fecha_inscripcion"],
+            )
+        )
+
+    result: List[EstudianteInscriptoRead] = []
+    for s in students_map.values():
+        carreras_list: List[CarreraInscriptaRead] = []
+        total_mat = 0
+        for c in s["carreras_dict"].values():
+            count = len(c["materias"])
+            total_mat += count
+            carreras_list.append(
+                CarreraInscriptaRead(
+                    carrera_id=c["carrera_id"],
+                    carrera_nombre=c["carrera_nombre"],
+                    carrera_codigo=c["carrera_codigo"],
+                    matriculacion_id=c.get("matriculacion_id"),
+                    total_materias=count,
+                    materias=c["materias"],
+                )
+            )
+
+        result.append(
+            EstudianteInscriptoRead(
+                estudiante_id=s["estudiante_id"],
+                nombre_completo=s["nombre_completo"],
+                cedula_identidad=s["cedula_identidad"],
+                codigo_estudiante=s["codigo_estudiante"],
+                telefono=s["telefono"],
+                correo=s["correo"],
+                estado_estudiante=s["estado_estudiante"],
+                activo=s["activo"],
+                foto_perfil_url=s["foto_perfil_url"],
+                carrera_asignada_id=s["carrera_asignada_id"],
+                carrera_asignada_nombre=s["carrera_asignada_nombre"],
+                total_carreras=len(carreras_list),
+                total_materias=total_mat,
+                carreras=carreras_list,
+            )
+        )
+
+    return result
+
+
+@router.get("/estudiantes-por-cobrar", response_model=List[EstudiantePorCobrarRead])
+def get_estudiantes_por_cobrar(
+    search: Optional[str] = Query(default=None, description="Búsqueda por nombre, CI o código"),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> List[EstudiantePorCobrarRead]:
+    """
+    Estudiantes registrados por marketing que todavía no tienen materias.
+    Es la bandeja para cobrar la garantía/anticipo antes de la matrícula.
+    """
+    where = [
+        "e.eliminado_en IS NULL",
+        "COALESCE(ee.codigo, '') IN ('INTERESADO', 'PREINSCRITO')",
+        """NOT EXISTS (
+            SELECT 1 FROM sgetecba.inscripciones i
+            WHERE i.estudiante_id = e.id AND i.eliminado_en IS NULL
+        )""",
+    ]
+    params: dict[str, Any] = {}
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        where.append("""(
+            LOWER(e.nombre_completo) LIKE LOWER(:term)
+            OR COALESCE(e.cedula_identidad, '') LIKE :term
+            OR LOWER(COALESCE(e.codigo_estudiante, '')) LIKE LOWER(:term)
+        )""")
+        params["term"] = term
+
+    rows = db.execute(
+        text(f"""
+            SELECT
+                e.id                          AS estudiante_id,
+                e.nombre_completo,
+                COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+                COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+                COALESCE(ee.nombre, 'Interesado') AS estado_estudiante,
+                e.carrera_id,
+                c.nombre                      AS carrera_nombre,
+                u.nombre_completo             AS registrado_por_nombre,
+                COALESCE(SUM(p.monto) FILTER (WHERE p.eliminado_en IS NULL), 0) AS total_pagado,
+                MAX(p.fecha_pago) FILTER (WHERE p.eliminado_en IS NULL) AS ultimo_pago,
+                COUNT(p.id) FILTER (WHERE p.eliminado_en IS NULL) AS cantidad_pagos
+            FROM sgetecba.estudiantes e
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            LEFT JOIN sgetecba.carreras c ON c.id = e.carrera_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = e.registrado_por_id
+            LEFT JOIN sgetecba.pagos_estudiante p ON p.estudiante_id = e.id
+            WHERE {' AND '.join(where)}
+            GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+                     ee.nombre, e.carrera_id, c.nombre, u.nombre_completo
+            ORDER BY e.nombre_completo
+        """),
+        params,
+    ).mappings().all()
+
+    return [
+        EstudiantePorCobrarRead(
+            estudiante_id=r["estudiante_id"],
+            nombre_completo=r["nombre_completo"],
+            cedula_identidad=r["cedula_identidad"],
+            codigo_estudiante=r["codigo_estudiante"],
+            estado_estudiante=r["estado_estudiante"],
+            carrera_id=r["carrera_id"],
+            carrera_nombre=r["carrera_nombre"],
+            registrado_por_nombre=r["registrado_por_nombre"],
+            total_pagado=float(r["total_pagado"] or 0),
+            ultimo_pago=r["ultimo_pago"],
+            cantidad_pagos=int(r["cantidad_pagos"] or 0),
+        )
+        for r in rows
+    ]
+
+
+@router.post("/pagos", status_code=status.HTTP_201_CREATED)
+def registrar_pago_estudiante(
+    payload: PagoEstudianteCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Registra una garantía, anticipo, pago de matrícula o pago del plan."""
+    concepto = payload.concepto.strip().upper()
+    conceptos_validos = {
+        "GARANTIA", "ADMISION", "MATRICULA", "PRACTICA",
+        "GRADUACION", "CUOTA", "PAGO_PLAN", "OTRO", "OTRO_INGRESO", "ARANCEL",
+    }
+    if concepto not in conceptos_validos:
+        raise HTTPException(status_code=400, detail="Concepto de pago no válido.")
+
+    estudiante = db.execute(
+        text("""
+            SELECT id, nombre_completo, cedula_identidad
+            FROM sgetecba.estudiantes
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": payload.estudiante_id},
+    ).mappings().first()
+    if not estudiante:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+
+    if payload.matriculacion_id is not None:
+        matricula = db.execute(
+            text("""
+                SELECT id FROM sgetecba.matriculaciones
+                WHERE id = :id AND estudiante_id = :eid AND eliminado_en IS NULL
+            """),
+            {"id": payload.matriculacion_id, "eid": payload.estudiante_id},
+        ).first()
+        if not matricula:
+            raise HTTPException(status_code=404, detail="Matrícula no encontrada para este estudiante.")
+
+    pago_id = db.execute(text("SELECT nextval('sgetecba.pagos_estudiante_id_seq')")).scalar_one()
+    numero_recibo = f"REC-{date.today():%Y%m%d}-{pago_id:06d}"
+
+    db.execute(
+        text("""
+            INSERT INTO sgetecba.pagos_estudiante
+                (id, estudiante_id, matriculacion_id, concepto, descripcion,
+                 monto, metodo_pago, numero_recibo, fecha_pago, estado,
+                 observacion, total_plan, registrado_por_id)
+            VALUES
+                (:id, :estudiante_id, :matriculacion_id, :concepto, :descripcion,
+                 :monto, :metodo_pago, :numero_recibo, :fecha_pago, 'REGISTRADO',
+                 :observacion, :total_plan, :registrado_por_id)
+        """),
+        {
+            "id": pago_id,
+            "estudiante_id": payload.estudiante_id,
+            "matriculacion_id": payload.matriculacion_id,
+            "concepto": concepto,
+            "descripcion": payload.descripcion,
+            "monto": payload.monto,
+            "metodo_pago": payload.metodo_pago.strip().upper(),
+            "numero_recibo": numero_recibo,
+            "fecha_pago": date.today(),
+            "observacion": payload.observacion,
+            "total_plan": payload.total_plan,
+            "registrado_por_id": current_user["user_id"],
+        },
+    )
+
+    # Antes de la matrícula, una garantía/anticipo deja al estudiante como preinscrito.
+    if payload.matriculacion_id is None and concepto in {"GARANTIA", "ADMISION", "MATRICULA"}:
+        db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET estado_estudiante_id = (
+                        SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'PREINSCRITO' LIMIT 1
+                    ),
+                    actualizado_en = now()
+                WHERE id = :eid
+                  AND estado_estudiante_id = (
+                      SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INTERESADO' LIMIT 1
+                  )
+            """),
+            {"eid": payload.estudiante_id},
+        )
+
+    total_pagado = db.execute(
+        text("""
+            SELECT COALESCE(SUM(monto), 0)
+            FROM sgetecba.pagos_estudiante
+            WHERE estudiante_id = :eid
+              AND eliminado_en IS NULL
+        """),
+        {"eid": payload.estudiante_id},
+    ).scalar() or 0
+    total_pagado = float(total_pagado)
+
+    estado_pago = None
+    if payload.matriculacion_id is not None and payload.total_plan is not None and payload.total_plan > 0:
+        estado_codigo = "PAGADO" if total_pagado + 0.005 >= float(payload.total_plan) else "PARCIAL"
+        estado_pago_id = db.execute(
+            text("SELECT id FROM sgetecba.estados_pago WHERE codigo = :codigo LIMIT 1"),
+            {"codigo": estado_codigo},
+        ).scalar()
+        if estado_pago_id:
+            db.execute(
+                text("""
+                    UPDATE sgetecba.matriculaciones
+                    SET estado_pago_id = :estado_id, actualizado_en = now()
+                    WHERE id = :id
+                """),
+                {"estado_id": estado_pago_id, "id": payload.matriculacion_id},
+            )
+            estado_pago = estado_codigo
+
+    db.commit()
+
+    saldo = None
+    if payload.total_plan is not None:
+        saldo = max(0.0, float(payload.total_plan) - total_pagado)
+
+    return {
+        "ok": True,
+        "pago": {
+            "id": pago_id,
+            "estudiante_id": payload.estudiante_id,
+            "matriculacion_id": payload.matriculacion_id,
+            "concepto": concepto,
+            "descripcion": payload.descripcion,
+            "monto": float(payload.monto),
+            "metodo_pago": payload.metodo_pago.strip().upper(),
+            "numero_recibo": numero_recibo,
+            "fecha_pago": str(date.today()),
+            "estado": "REGISTRADO",
+            "observacion": payload.observacion,
+            "total_plan": payload.total_plan,
+            "registrado_por_nombre": None,
+        },
+        "total_pagado": total_pagado,
+        "saldo": saldo,
+        "estado_pago": estado_pago,
+    }
+
+
+@router.get("/pagos", response_model=List[PagoEstudianteRead])
+def listar_pagos_estudiante(
+    estudiante_id: int = Query(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> List[PagoEstudianteRead]:
+    rows = db.execute(
+        text("""
+            SELECT
+                p.id, p.estudiante_id, p.matriculacion_id, p.concepto, p.descripcion,
+                p.monto, p.metodo_pago, p.numero_recibo, p.fecha_pago, p.estado,
+                p.observacion, p.total_plan, u.nombre_completo AS registrado_por_nombre
+            FROM sgetecba.pagos_estudiante p
+            LEFT JOIN sgetecba.usuarios u ON u.id = p.registrado_por_id
+            WHERE p.estudiante_id = :eid AND p.eliminado_en IS NULL
+            ORDER BY p.fecha_pago DESC, p.id DESC
+        """),
+        {"eid": estudiante_id},
+    ).mappings().all()
+
+    return [
+        PagoEstudianteRead(
+            id=r["id"],
+            estudiante_id=r["estudiante_id"],
+            matriculacion_id=r["matriculacion_id"],
+            concepto=r["concepto"],
+            descripcion=r["descripcion"],
+            monto=float(r["monto"]),
+            metodo_pago=r["metodo_pago"],
+            numero_recibo=r["numero_recibo"],
+            fecha_pago=r["fecha_pago"],
+            estado=r["estado"],
+            observacion=r["observacion"],
+            total_plan=float(r["total_plan"]) if r["total_plan"] is not None else None,
+            registrado_por_nombre=r["registrado_por_nombre"],
+        )
+        for r in rows
+    ]
+
+
+def _plan_detail(db: Session, plan_id: int) -> dict | None:
+    header = db.execute(
+        text("""
+            SELECT
+                p.id, p.estudiante_id, p.matriculacion_id, p.periodo_academico_id,
+                p.carrera_id, p.total_plan, p.total_inicial, p.total_colegiatura,
+                p.anticipo_aplicado, p.total_pagado, p.total_beca, p.saldo, p.estado,
+                p.observacion, p.fecha_generacion,
+                e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+                e.phone AS telefono, e.correo::text AS correo,
+                c.nombre AS carrera_nombre, pa.nombre AS periodo_nombre
+            FROM sgetecba.planes_pago_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+            LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
+            WHERE p.id = :id AND p.eliminado_en IS NULL
+        """),
+        {"id": plan_id},
+    ).mappings().first()
+    if not header:
+        return None
+    items = db.execute(
+        text("""
+            SELECT id, tipo, nro_cuota, descripcion, observacion, fecha_vencimiento,
+                   monto, monto_pagado, monto_beca, beca_id, estado, orden
+            FROM sgetecba.plan_pago_items
+            WHERE plan_id = :id
+            ORDER BY orden, id
+        """),
+        {"id": plan_id},
+    ).mappings().all()
+    data = dict(header)
+    for key in ("total_plan", "total_inicial", "total_colegiatura", "anticipo_aplicado", "total_pagado", "total_beca", "saldo"):
+        data[key] = float(data[key] or 0)
+    data["foto_perfil_url"] = _resolve_fotos(int(data["estudiante_id"]))[0]
+    data["items"] = [
+        {
+            **dict(item),
+            "monto": float(item["monto"] or 0),
+            "monto_pagado": float(item["monto_pagado"] or 0),
+            "monto_beca": float(item["monto_beca"] or 0),
+        }
+        for item in items
+    ]
+    return data
+
+
+def _fmt_fecha(valor: Any) -> str:
+    if hasattr(valor, "strftime"):
+        return valor.strftime("%d/%m/%Y")
+    return str(valor) if valor else "-"
+
+
+def _fmt_hora(valor: Any) -> str:
+    if hasattr(valor, "strftime"):
+        return valor.strftime("%H:%M")
+    return ""
+
+
+def _pagos_pdf(rows: list, incluir_grupo: bool = True) -> list[dict]:
+    pagos: list[dict] = []
+    for row in rows:
+        pago = {
+            "id": row["id"],
+            "fecha": _fmt_fecha(row.get("fecha_pago")),
+            "hora": _fmt_hora(row.get("creado_en")),
+            "tipo": row.get("concepto") or "PAGO",
+            "descripcion": row.get("descripcion") or "Pago",
+            "monto": float(row.get("monto") or 0),
+            "metodo_pago": row.get("metodo_pago") or "-",
+            "numero_recibo": row.get("numero_recibo") or "-",
+            "registrado_por": row.get("registrado_por_nombre") or "-",
+            "observacion": row.get("observacion"),
+        }
+        if incluir_grupo:
+            pago["grupo_comprobante"] = row.get("grupo_comprobante")
+        pagos.append(pago)
+    return pagos
+
+
+def _datos_pdf_plan(plan: dict, rows: list, generado_por: str | None = None) -> dict:
+    pagos = _pagos_pdf(rows)
+    metodos = sorted({p["metodo_pago"] for p in pagos if p["metodo_pago"] and p["metodo_pago"] != "-"})
+    registradores = sorted({p["registrado_por"] for p in pagos if p["registrado_por"] and p["registrado_por"] != "-"})
+    observaciones = []
+    for p in pagos:
+        obs = (p.get("observacion") or "").strip()
+        if obs and obs not in observaciones:
+            observaciones.append(obs)
+
+    return {
+        "estudiante": {
+            "nombre_completo": plan.get("nombre_completo"),
+            "cedula_identidad": plan.get("cedula_identidad"),
+            "codigo_estudiante": plan.get("codigo_estudiante"),
+            "telefono": plan.get("telefono"),
+            "correo": plan.get("correo"),
+        },
+        "carrera": {"nombre": plan.get("carrera_nombre") or "Carrera por asignar"},
+        "periodo": {"nombre": plan.get("periodo_nombre") or "Sin período"},
+        "plan": {
+            "id": plan.get("id"),
+            "total_plan": float(plan.get("total_plan") or 0),
+            "total_pagado": float(plan.get("total_pagado") or 0),
+            "saldo": float(plan.get("saldo") or 0),
+            "estado": plan.get("estado") or "PENDIENTE",
+            "anticipo_aplicado": float(plan.get("anticipo_aplicado") or 0),
+        },
+        "pagos": pagos,
+        "metodo_pago": " / ".join(metodos) if metodos else "-",
+        "registrado_por": " / ".join(registradores) if registradores else "-",
+        "observacion": " | ".join(observaciones) if observaciones else plan.get("observacion"),
+        "generado_por": generado_por,
+    }
+
+
+_PAGOS_PLAN_SELECT = """
+    SELECT
+        p.id, p.fecha_pago, p.creado_en, p.concepto, p.descripcion, p.monto,
+        p.metodo_pago, p.numero_recibo, p.observacion, p.grupo_comprobante,
+        i.plan_id, u.nombre_completo AS registrado_por_nombre
+    FROM sgetecba.pagos_estudiante p
+    JOIN sgetecba.plan_pago_items i ON i.id = p.plan_item_id
+    LEFT JOIN sgetecba.usuarios u ON u.id = p.registrado_por_id
+"""
+
+
+def _pagos_de_plan(db: Session, plan_id: int) -> list:
+    return db.execute(
+        text(_PAGOS_PLAN_SELECT + """
+            WHERE i.plan_id = :id AND p.eliminado_en IS NULL
+            ORDER BY p.fecha_pago, p.id
+        """),
+        {"id": plan_id},
+    ).mappings().all()
+
+
+def _pagos_de_grupo(db: Session, grupo: str) -> list:
+    return db.execute(
+        text(_PAGOS_PLAN_SELECT + """
+            WHERE p.grupo_comprobante = :grupo AND p.eliminado_en IS NULL
+            ORDER BY p.id
+        """),
+        {"grupo": grupo},
+    ).mappings().all()
+
+
+def _nombre_usuario(db: Session, user_id: int | None) -> str:
+    if not user_id:
+        return "Caja TECBA"
+    nombre = db.execute(
+        text("SELECT nombre_completo FROM sgetecba.usuarios WHERE id = :id"),
+        {"id": user_id},
+    ).scalar()
+    return nombre or "Caja TECBA"
+
+
+def _beca_aplicada_en_otra_carrera(db: Session, beca_id: int, carrera_id: int | None) -> bool:
+    if not carrera_id:
+        return False
+    return bool(
+        db.execute(
+            text("""
+                SELECT 1
+                FROM sgetecba.beca_aplicaciones ba
+                JOIN sgetecba.planes_pago_estudiante p ON p.id = ba.plan_id
+                WHERE ba.beca_id = :beca_id
+                  AND p.eliminado_en IS NULL
+                  AND p.carrera_id IS NOT NULL
+                  AND p.carrera_id <> :carrera_id
+                LIMIT 1
+            """),
+            {"beca_id": beca_id, "carrera_id": carrera_id},
+        ).first()
+    )
+
+
+@router.get("/estudiantes/{estudiante_id}/beca")
+def obtener_beca_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict | None:
+    row = db.execute(
+        text("""
+            SELECT be.id, be.estudiante_id, be.tipo_beca_id, tb.nombre AS tipo_beca_nombre,
+                   tb.codigo AS tipo_beca_codigo,
+                   COALESCE(
+                       be.condicion,
+                       CASE tb.codigo
+                           WHEN 'SOCIAL_GOBIERNO' THEN 'BECADO'
+                           WHEN 'INSTITUCIONAL' THEN 'BECADO_INSTITUCIONAL'
+                           ELSE 'BECADO'
+                       END
+                   ) AS condicion,
+                   be.carrera_id, c.nombre AS carrera_nombre,
+                   be.periodo_academico_id, pa.nombre AS periodo_nombre,
+                   be.documento_url, be.documento_pendiente, be.observacion,
+                   be.version, be.activo, be.creado_en
+            FROM sgetecba.becas_estudiante be
+            JOIN sgetecba.tipos_beca tb ON tb.id = be.tipo_beca_id
+            LEFT JOIN sgetecba.carreras c ON c.id = be.carrera_id
+            LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = be.periodo_academico_id
+            WHERE be.estudiante_id = :eid AND be.activo = true AND be.eliminado_en IS NULL
+            ORDER BY be.creado_en DESC LIMIT 1
+        """),
+        {"eid": estudiante_id},
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+@router.post("/planes/{plan_id}/beca")
+def aplicar_beca_plan(
+    plan_id: int,
+    payload: BecaAplicacionPayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Aplica o actualiza la cobertura de beca sobre las cuotas/cargos del plan."""
+    plan = db.execute(
+        text("""
+            SELECT id, estudiante_id, matriculacion_id, carrera_id, total_plan, total_beca
+            FROM sgetecba.planes_pago_estudiante
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": plan_id},
+    ).mappings().first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    beca = db.execute(
+        text("""
+            SELECT id, estudiante_id, carrera_id, documento_url, documento_pendiente,
+                   observacion, version
+            FROM sgetecba.becas_estudiante
+            WHERE id = :id AND activo = true AND eliminado_en IS NULL
+        """),
+        {"id": payload.beca_id},
+    ).mappings().first()
+    if not beca:
+        raise HTTPException(status_code=404, detail="Beca activa no encontrada.")
+    if int(beca["estudiante_id"]) != int(plan["estudiante_id"]):
+        raise HTTPException(status_code=400, detail="La beca no pertenece al estudiante del plan.")
+    if _beca_aplicada_en_otra_carrera(db, int(beca["id"]), plan.get("carrera_id")):
+        raise HTTPException(
+            status_code=400,
+            detail="La beca ya fue aplicada a un plan de otra carrera. Una beca solo puede cubrir una carrera.",
+        )
+
+    items = db.execute(
+        text("""
+            SELECT id, descripcion, monto, monto_pagado, monto_beca, estado
+            FROM sgetecba.plan_pago_items
+            WHERE plan_id = :pid
+            ORDER BY orden, id
+        """),
+        {"pid": plan_id},
+    ).mappings().all()
+    items_por_id = {int(i["id"]): i for i in items}
+    montos = {int(p.item_id): float(p.monto_beca) for p in payload.items}
+
+    if set(montos.keys()) != set(items_por_id.keys()):
+        raise HTTPException(
+            status_code=400,
+            detail="La cobertura debe incluir todos los conceptos y cuotas del plan.",
+        )
+
+    detalle = []
+    hay_pagos = False
+    hay_cambios = False
+    for item_id, item in items_por_id.items():
+        nuevo_beca = float(montos[item_id])
+        monto = float(item["monto"] or 0)
+        pagado = float(item["monto_pagado"] or 0)
+        beca_actual = float(item["monto_beca"] or 0)
+        if pagado > 0:
+            hay_pagos = True
+        if abs(nuevo_beca - beca_actual) > 0.005:
+            hay_cambios = True
+        if nuevo_beca > monto + 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail=f"La beca de '{item['descripcion']}' no puede superar el monto (Bs {monto:.2f}).",
+            )
+        if pagado > 0 and abs(nuevo_beca - beca_actual) > 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{item['descripcion']}' ya tiene pagos registrados y no se puede modificar. "
+                       "Emití una nueva carta solo para las cuotas pendientes.",
+            )
+        detalle.append({
+            "item_id": item_id,
+            "descripcion": item["descripcion"],
+            "monto": monto,
+            "monto_beca": nuevo_beca,
+        })
+
+    if hay_pagos and hay_cambios and (
+        not payload.documento_url or payload.documento_url == beca["documento_url"]
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Hay pagos registrados. Para modificar la cobertura de las cuotas pendientes, "
+                   "cargá una nueva carta o adenda firmada.",
+        )
+
+    for item_id, nuevo_beca in montos.items():
+        db.execute(
+            text("""
+                UPDATE sgetecba.plan_pago_items
+                SET monto_beca = :beca,
+                    beca_id = :beca_id,
+                    estado = CASE
+                        WHEN :beca >= monto - 0.005 THEN 'CUBIERTO_BECA'
+                        WHEN monto_pagado >= monto - :beca - 0.005 THEN 'PAGADO'
+                        WHEN monto_pagado > 0 OR :beca > 0 THEN 'PARCIAL'
+                        ELSE 'PENDIENTE'
+                    END,
+                    actualizado_en = now()
+                WHERE id = :id AND plan_id = :pid
+            """),
+            {"beca": nuevo_beca, "beca_id": payload.beca_id, "id": item_id, "pid": plan_id},
+        )
+
+    total_beca = db.execute(
+        text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
+    total_pagado = db.execute(
+        text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
+    total_beca = float(total_beca)
+    total_pagado = float(total_pagado)
+    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado)
+    if saldo <= 0.005:
+        estado = "PAGADO" if total_pagado > 0 else "CUBIERTO_BECA"
+    elif total_pagado > 0 or total_beca > 0:
+        estado = "PARCIAL"
+    else:
+        estado = "PENDIENTE"
+
+    db.execute(
+        text("""
+            UPDATE sgetecba.planes_pago_estudiante
+            SET total_beca = :beca, total_pagado = :pagado, saldo = :saldo, estado = :estado,
+                actualizado_en = now()
+            WHERE id = :id
+        """),
+        {"beca": total_beca, "pagado": total_pagado, "saldo": saldo, "estado": estado, "id": plan_id},
+    )
+
+    if payload.documento_url:
+        db.execute(
+            text("""
+                UPDATE sgetecba.becas_estudiante
+                SET documento_url = :documento_url,
+                    documento_pendiente = false,
+                    version = version + 1,
+                    observacion = COALESCE(:observacion, observacion),
+                    actualizado_en = now()
+                WHERE id = :id
+            """),
+            {"documento_url": payload.documento_url, "observacion": payload.observacion, "id": payload.beca_id},
+        )
+    elif payload.observacion is not None:
+        db.execute(
+            text("""
+                UPDATE sgetecba.becas_estudiante
+                SET observacion = :observacion, actualizado_en = now()
+                WHERE id = :id
+            """),
+            {"observacion": payload.observacion, "id": payload.beca_id},
+        )
+
+    db.execute(
+        text("""
+            INSERT INTO sgetecba.beca_aplicaciones
+                (plan_id, beca_id, documento_url, observacion, detalle, creado_por_id)
+            VALUES
+                (:plan_id, :beca_id, :documento_url, :observacion, CAST(:detalle AS jsonb), :creado_por)
+        """),
+        {
+            "plan_id": plan_id,
+            "beca_id": payload.beca_id,
+            "documento_url": payload.documento_url or beca["documento_url"],
+            "observacion": payload.observacion,
+            "detalle": json.dumps(detalle, ensure_ascii=False),
+            "creado_por": current_user["user_id"],
+        },
+    )
+
+    if plan["matriculacion_id"]:
+        estado_pago_id = db.execute(
+            text("SELECT id FROM sgetecba.estados_pago WHERE codigo = :codigo LIMIT 1"),
+            {"codigo": "PAGADO" if saldo <= 0.005 else "PARCIAL"},
+        ).scalar()
+        if estado_pago_id:
+            db.execute(
+                text("""
+                    UPDATE sgetecba.matriculaciones
+                    SET estado_pago_id = :estado_id, actualizado_en = now()
+                    WHERE id = :id
+                """),
+                {"estado_id": estado_pago_id, "id": plan["matriculacion_id"]},
+            )
+
+    db.commit()
+    return _plan_detail(db, plan_id) or {}
+
+
+@router.post("/planes", status_code=status.HTTP_201_CREATED)
+def guardar_plan_pago(
+    payload: PlanPagoCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    estudiante = db.execute(
+        text("SELECT id FROM sgetecba.estudiantes WHERE id = :id AND eliminado_en IS NULL"),
+        {"id": payload.estudiante_id},
+    ).first()
+    if not estudiante:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    if payload.matriculacion_id is not None:
+        matricula = db.execute(
+            text("""
+                SELECT id FROM sgetecba.matriculaciones
+                WHERE id = :id AND estudiante_id = :eid AND eliminado_en IS NULL
+            """),
+            {"id": payload.matriculacion_id, "eid": payload.estudiante_id},
+        ).first()
+        if not matricula:
+            raise HTTPException(status_code=404, detail="Matrícula no encontrada para este estudiante.")
+
+    total_beca = sum(float(item.monto_beca or 0) for item in payload.items)
+    for item in payload.items:
+        if float(item.monto_beca or 0) > float(item.monto or 0) + 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail=f"La beca de '{item.descripcion}' no puede superar el monto del concepto.",
+            )
+    if total_beca > float(payload.total_plan or 0) + 0.005:
+        raise HTTPException(status_code=400, detail="La beca no puede superar el total del plan.")
+    if total_beca > 0 and not payload.beca_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Debe indicar la beca del estudiante para aplicar una cobertura.",
+        )
+
+    beca = None
+    if payload.beca_id:
+        beca = db.execute(
+            text("""
+                SELECT id, estudiante_id, carrera_id, documento_url
+                FROM sgetecba.becas_estudiante
+                WHERE id = :id AND activo = true AND eliminado_en IS NULL
+            """),
+            {"id": payload.beca_id},
+        ).mappings().first()
+        if not beca:
+            raise HTTPException(status_code=404, detail="Beca activa no encontrada.")
+        if int(beca["estudiante_id"]) != int(payload.estudiante_id):
+            raise HTTPException(status_code=400, detail="La beca no pertenece al estudiante.")
+        if _beca_aplicada_en_otra_carrera(db, int(beca["id"]), payload.carrera_id):
+            raise HTTPException(
+                status_code=400,
+                detail="La beca ya fue aplicada a un plan de otra carrera. Una beca solo puede cubrir una carrera.",
+            )
+
+    existente = db.execute(
+        text("""
+            SELECT id FROM sgetecba.planes_pago_estudiante
+            WHERE estudiante_id = :eid
+              AND COALESCE(matriculacion_id, 0) = COALESCE(:mid, 0)
+              AND eliminado_en IS NULL
+            LIMIT 1
+        """),
+        {"eid": payload.estudiante_id, "mid": payload.matriculacion_id},
+    ).scalar()
+    if existente:
+        pagos = db.execute(
+            text("""
+                SELECT 1
+                FROM sgetecba.pagos_estudiante p
+                JOIN sgetecba.plan_pago_items i ON i.id = p.plan_item_id
+                WHERE i.plan_id = :id AND p.eliminado_en IS NULL
+                LIMIT 1
+            """),
+            {"id": existente},
+        ).first()
+        if pagos:
+            raise HTTPException(
+                status_code=409,
+                detail="Este estudiante ya tiene pagos registrados en su plan. No se puede recalcular.",
+            )
+        beca_aplicada = db.execute(
+            text("SELECT 1 FROM sgetecba.beca_aplicaciones WHERE plan_id = :id LIMIT 1"),
+            {"id": existente},
+        ).first()
+        if beca_aplicada:
+            raise HTTPException(
+                status_code=409,
+                detail="Este plan ya tiene cobertura de beca aplicada. Eliminá el plan y generá uno nuevo para recalcular.",
+            )
+        db.execute(text("DELETE FROM sgetecba.plan_pago_items WHERE plan_id = :id"), {"id": existente})
+        db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante WHERE id = :id"), {"id": existente})
+
+    plan_id = db.execute(
+        text("""
+            INSERT INTO sgetecba.planes_pago_estudiante
+                (estudiante_id, matriculacion_id, periodo_academico_id, carrera_id,
+                 total_plan, total_inicial, total_colegiatura, anticipo_aplicado,
+                 total_pagado, total_beca, saldo, estado, observacion, generado_por_id)
+            VALUES
+                (:estudiante_id, :matriculacion_id, :periodo_id, :carrera_id,
+                 :total_plan, :total_inicial, :total_colegiatura, :anticipo,
+                 0, :total_beca, :saldo, :estado, :observacion, :generado_por)
+            RETURNING id
+        """),
+        {
+            "estudiante_id": payload.estudiante_id,
+            "matriculacion_id": payload.matriculacion_id,
+            "periodo_id": payload.periodo_academico_id,
+            "carrera_id": payload.carrera_id,
+            "total_plan": payload.total_plan,
+            "total_inicial": payload.total_inicial,
+            "total_colegiatura": payload.total_colegiatura,
+            "anticipo": payload.anticipo_aplicado,
+            "total_beca": total_beca,
+            "saldo": max(0.0, float(payload.total_plan or 0) - total_beca),
+            "estado": (
+                "CUBIERTO_BECA" if total_beca > 0 and total_beca >= float(payload.total_plan or 0) - 0.005
+                else "PARCIAL" if total_beca > 0
+                else "PENDIENTE"
+            ),
+            "observacion": payload.observacion,
+            "generado_por": current_user["user_id"],
+        },
+    ).scalar_one()
+
+    for index, item in enumerate(payload.items):
+        tipo = item.tipo.strip().upper()
+        if tipo not in {"ADMISION", "MATRICULA", "PRACTICA", "GRADUACION", "CUOTA", "OTRO", "OTRO_INGRESO", "ARANCEL"}:
+            raise HTTPException(status_code=400, detail=f"Tipo de ítem no válido: {item.tipo}.")
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.plan_pago_items
+                    (plan_id, tipo, nro_cuota, descripcion, observacion, fecha_vencimiento,
+                     monto, monto_beca, beca_id, monto_pagado, estado, orden)
+                VALUES
+                    (:plan_id, :tipo, :nro_cuota, :descripcion, :observacion, :fecha,
+                     :monto, :monto_beca, :beca_id, 0, :estado, :orden)
+            """),
+            {
+                "plan_id": plan_id,
+                "tipo": tipo,
+                "nro_cuota": item.nro_cuota,
+                "descripcion": item.descripcion,
+                "observacion": item.observacion,
+                "fecha": item.fecha_vencimiento,
+                "monto": item.monto,
+                "monto_beca": float(item.monto_beca or 0),
+                "beca_id": payload.beca_id if float(item.monto_beca or 0) > 0 else None,
+                "estado": (
+                    "PAGADO" if item.monto <= 0
+                    else "CUBIERTO_BECA" if float(item.monto_beca or 0) >= item.monto - 0.005
+                    else "PENDIENTE"
+                ),
+                "orden": item.orden or index,
+            },
+        )
+
+    if total_beca > 0 and beca:
+        documento = payload.beca_documento_url or beca["documento_url"]
+        if payload.beca_documento_url:
+            db.execute(
+                text("""
+                    UPDATE sgetecba.becas_estudiante
+                    SET documento_url = :documento_url,
+                        documento_pendiente = false,
+                        version = version + 1,
+                        observacion = COALESCE(:observacion, observacion),
+                        actualizado_en = now()
+                    WHERE id = :id
+                """),
+                {
+                    "documento_url": payload.beca_documento_url,
+                    "observacion": payload.beca_observacion,
+                    "id": payload.beca_id,
+                },
+            )
+        elif payload.beca_observacion:
+            db.execute(
+                text("""
+                    UPDATE sgetecba.becas_estudiante
+                    SET observacion = :observacion, actualizado_en = now()
+                    WHERE id = :id
+                """),
+                {"observacion": payload.beca_observacion, "id": payload.beca_id},
+            )
+
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.beca_aplicaciones
+                    (plan_id, beca_id, documento_url, observacion, detalle, creado_por_id)
+                VALUES
+                    (:plan_id, :beca_id, :documento_url, :observacion, CAST(:detalle AS jsonb), :creado_por)
+            """),
+            {
+                "plan_id": plan_id,
+                "beca_id": payload.beca_id,
+                "documento_url": documento,
+                "observacion": payload.beca_observacion,
+                "detalle": json.dumps(
+                    [
+                        {
+                            "item_id": None,
+                            "descripcion": item.descripcion,
+                            "monto": float(item.monto or 0),
+                            "monto_beca": float(item.monto_beca or 0),
+                        }
+                        for item in payload.items
+                    ],
+                    ensure_ascii=False,
+                ),
+                "creado_por": current_user["user_id"],
+            },
+        )
+
+    db.commit()
+    return _plan_detail(db, plan_id) or {}
+
+
+@router.get("/planes")
+def listar_planes_pago(
+    search: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> list[dict]:
+    where = ["p.eliminado_en IS NULL"]
+    params: dict[str, Any] = {}
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        where.append("""(
+            LOWER(e.nombre_completo) LIKE LOWER(:term)
+            OR COALESCE(e.cedula_identidad, '') LIKE :term
+            OR LOWER(COALESCE(e.codigo_estudiante, '')) LIKE LOWER(:term)
+        )""")
+        params["term"] = term
+    rows = db.execute(
+        text(f"""
+            SELECT
+                p.id, p.estudiante_id, p.matriculacion_id, p.total_plan,
+                p.total_pagado, p.total_beca, p.saldo, p.estado, p.fecha_generacion,
+                e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+                c.nombre AS carrera_nombre, pa.nombre AS periodo_nombre,
+                COUNT(i.id) AS total_items,
+                COUNT(i.id) FILTER (WHERE i.estado = 'PENDIENTE' OR i.estado = 'PARCIAL') AS items_pendientes
+            FROM sgetecba.planes_pago_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+            LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
+            LEFT JOIN sgetecba.plan_pago_items i ON i.plan_id = p.id
+            WHERE {' AND '.join(where)}
+            GROUP BY p.id, e.id, c.nombre, pa.nombre
+            ORDER BY p.fecha_generacion DESC, p.id DESC
+        """),
+        params,
+    ).mappings().all()
+    return [
+        {
+            **dict(r),
+            "total_plan": float(r["total_plan"] or 0),
+            "total_pagado": float(r["total_pagado"] or 0),
+            "total_beca": float(r["total_beca"] or 0),
+            "saldo": float(r["saldo"] or 0),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/planes/{plan_id}")
+def obtener_plan_pago(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    plan = _plan_detail(db, plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+    return plan
+
+
+@router.post("/planes/{plan_id}/pagos")
+def pagar_items_plan(
+    plan_id: int,
+    payload: PagoPlanItemsPayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    plan = db.execute(
+        text("""
+            SELECT id, estudiante_id, matriculacion_id, total_plan, total_beca
+            FROM sgetecba.planes_pago_estudiante
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": plan_id},
+    ).mappings().first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    montos = {int(p.item_id): float(p.monto) for p in payload.items}
+    item_ids = list(montos.keys())
+    items = db.execute(
+        text("""
+            SELECT id, tipo, descripcion, monto, monto_pagado, monto_beca
+            FROM sgetecba.plan_pago_items
+            WHERE plan_id = :pid AND id = ANY(:ids)
+            ORDER BY orden, id
+        """),
+        {"pid": plan_id, "ids": item_ids},
+    ).mappings().all()
+    if len(items) != len(item_ids):
+        raise HTTPException(status_code=400, detail="Uno o más ítems no pertenecen al plan.")
+
+    grupo = f"REC-{date.today():%Y%m%d}-{plan_id:06d}-{uuid.uuid4().hex[:4].upper()}"
+    pagos = []
+    for index, item in enumerate(items, start=1):
+        restante = (
+            float(item["monto"] or 0)
+            - float(item["monto_beca"] or 0)
+            - float(item["monto_pagado"] or 0)
+        )
+        monto_pagar = float(montos[int(item["id"])])
+        if restante <= 0:
+            raise HTTPException(status_code=400, detail=f"El concepto '{item['descripcion']}' ya está cubierto o pagado.")
+        if monto_pagar > restante + 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail=f"El monto para '{item['descripcion']}' supera el saldo pendiente (Bs {restante:.2f}).",
+            )
+        pago_id = db.execute(text("SELECT nextval('sgetecba.pagos_estudiante_id_seq')")).scalar_one()
+        numero = f"{grupo}-{index}"
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.pagos_estudiante
+                    (id, estudiante_id, matriculacion_id, plan_item_id, grupo_comprobante,
+                     concepto, descripcion, monto, metodo_pago, numero_recibo,
+                     fecha_pago, estado, observacion, total_plan, registrado_por_id)
+                VALUES
+                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :grupo,
+                     :concepto, :descripcion, :monto, :metodo, :numero,
+                     :fecha, 'REGISTRADO', :observacion, :total_plan, :registrado_por)
+            """),
+            {
+                "id": pago_id,
+                "estudiante_id": plan["estudiante_id"],
+                "matriculacion_id": plan["matriculacion_id"],
+                "plan_item_id": item["id"],
+                "grupo": grupo,
+                "concepto": item["tipo"],
+                "descripcion": item["descripcion"],
+                "monto": monto_pagar,
+                "metodo": payload.metodo_pago.strip().upper(),
+                "numero": numero,
+                "fecha": date.today(),
+                "observacion": payload.observacion,
+                "total_plan": plan["total_plan"],
+                "registrado_por": current_user["user_id"],
+            },
+        )
+        db.execute(
+            text("""
+                UPDATE sgetecba.plan_pago_items
+                SET monto_pagado = monto_pagado + :monto,
+                    estado = CASE
+                        WHEN monto_beca >= monto - 0.005 THEN 'CUBIERTO_BECA'
+                        WHEN monto_pagado + :monto >= monto - monto_beca - 0.005 THEN 'PAGADO'
+                        WHEN monto_beca > 0 OR monto_pagado + :monto > 0 THEN 'PARCIAL'
+                        ELSE 'PENDIENTE'
+                    END,
+                    actualizado_en = now()
+                WHERE id = :id
+            """),
+            {"monto": monto_pagar, "id": item["id"]},
+        )
+        pagos.append({
+            "item_id": item["id"],
+            "concepto": item["tipo"],
+            "descripcion": item["descripcion"],
+            "monto": monto_pagar,
+            "numero_recibo": numero,
+        })
+
+    total_pagado = db.execute(
+        text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
+    total_pagado = float(total_pagado)
+    total_beca = db.execute(
+        text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
+    total_beca = float(total_beca)
+    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado)
+    if saldo <= 0.005:
+        estado = "PAGADO" if total_pagado > 0 else "CUBIERTO_BECA"
+    elif total_pagado > 0 or total_beca > 0:
+        estado = "PARCIAL"
+    else:
+        estado = "PENDIENTE"
+    db.execute(
+        text("""
+            UPDATE sgetecba.planes_pago_estudiante
+            SET total_pagado = :pagado, total_beca = :beca, saldo = :saldo, estado = :estado,
+                actualizado_en = now()
+            WHERE id = :id
+        """),
+        {"pagado": total_pagado, "beca": total_beca, "saldo": saldo, "estado": estado, "id": plan_id},
+    )
+    if plan["matriculacion_id"]:
+        estado_pago_id = db.execute(
+            text("SELECT id FROM sgetecba.estados_pago WHERE codigo = :codigo LIMIT 1"),
+            {"codigo": "PAGADO" if estado in {"PAGADO", "CUBIERTO_BECA"} else "PARCIAL"},
+        ).scalar()
+        if estado_pago_id:
+            db.execute(
+                text("""
+                    UPDATE sgetecba.matriculaciones
+                    SET estado_pago_id = :estado_id, actualizado_en = now()
+                    WHERE id = :id
+                """),
+                {"estado_id": estado_pago_id, "id": plan["matriculacion_id"]},
+            )
+    db.commit()
+    return {
+        "ok": True,
+        "grupo_comprobante": grupo,
+        "pagos": pagos,
+        "total_pagado": total_pagado,
+        "total_beca": total_beca,
+        "saldo": saldo,
+        "estado": estado,
+        "metodo_pago": payload.metodo_pago.strip().upper(),
+        "fecha_pago": date.today().isoformat(),
+        "registrado_por": _nombre_usuario(db, current_user.get("user_id")),
+        "observacion": payload.observacion,
+        "plan": _plan_detail(db, plan_id),
+    }
+
+
+# ---------------------------------------------------------------------------
+# OTROS INGRESOS / ARANCELES / CARGOS EXTRA
+# ---------------------------------------------------------------------------
+
+@router.get("/conceptos-otros-ingresos", response_model=List[ConceptoOtroIngresoRead])
+def listar_conceptos_otros_ingresos(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> list[dict]:
+    """Lista todos los conceptos de cobro adicionales (Otros Ingresos) disponibles."""
+    rows = db.execute(text("""
+        SELECT id, codigo, nombre, monto_default, carreras_aplicables, descripcion, activo
+        FROM sgetecba.conceptos_otros_ingresos
+        WHERE activo = true
+        ORDER BY id ASC
+    """)).mappings().all()
+    return [
+        {
+            **dict(r),
+            "monto_default": float(r["monto_default"] or 0),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/conceptos-otros-ingresos", status_code=status.HTTP_201_CREATED)
+def crear_concepto_otro_ingreso(
+    payload: ConceptoOtroIngresoCreate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Registra un nuevo concepto de cobro adicional en el catálogo institucional."""
+    cod = payload.codigo.strip().upper().replace(" ", "_")
+    existente = db.execute(
+        text("SELECT id FROM sgetecba.conceptos_otros_ingresos WHERE codigo = :cod"),
+        {"cod": cod}
+    ).first()
+    if existente:
+        raise HTTPException(status_code=400, detail=f"Ya existe un concepto con el código '{cod}'.")
+
+    nuevo_id = db.execute(
+        text("""
+            INSERT INTO sgetecba.conceptos_otros_ingresos
+                (codigo, nombre, monto_default, carreras_aplicables, descripcion, activo)
+            VALUES
+                (:codigo, :nombre, :monto, :carreras, :descripcion, true)
+            RETURNING id
+        """),
+        {
+            "codigo": cod,
+            "nombre": payload.nombre.strip().upper(),
+            "monto": payload.monto_default,
+            "carreras": payload.carreras_aplicables or "Todas las carreras",
+            "descripcion": payload.descripcion,
+        }
+    ).scalar_one()
+    db.commit()
+    return {"ok": True, "id": nuevo_id, "mensaje": "Concepto de Otro Ingreso creado exitosamente."}
+
+
+@router.post("/planes/{plan_id}/agregar-cargo", status_code=status.HTTP_201_CREATED)
+def agregar_cargo_a_plan(
+    plan_id: int,
+    payload: AgregarCargoPlanPayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """
+    Agrega un nuevo cargo (ej. Kardex, Certificado, 2da/3ra Instancia) a las cuotas y cargos del estudiante.
+    Permite opcionalmente cobrar de inmediato (total o parcial).
+    """
+    plan = db.execute(
+        text("""
+            SELECT id, estudiante_id, matriculacion_id, total_plan, total_pagado, total_beca, saldo
+            FROM sgetecba.planes_pago_estudiante
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": plan_id},
+    ).mappings().first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    max_orden = db.execute(
+        text("SELECT COALESCE(MAX(orden), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+        {"pid": plan_id}
+    ).scalar() or 0
+    next_orden = int(max_orden) + 1
+
+    tipo = (payload.tipo or "OTRO_INGRESO").strip().upper()
+    descripcion = payload.descripcion.strip().upper()
+    monto_cargo = float(payload.monto)
+
+    item_id = db.execute(
+        text("""
+            INSERT INTO sgetecba.plan_pago_items
+                (plan_id, tipo, descripcion, monto, monto_pagado, monto_beca, estado, orden, observacion, creado_en, actualizado_en)
+            VALUES
+                (:plan_id, :tipo, :descripcion, :monto, 0, 0, 'PENDIENTE', :orden, :observacion, now(), now())
+            RETURNING id
+        """),
+        {
+            "plan_id": plan_id,
+            "tipo": tipo,
+            "descripcion": descripcion,
+            "monto": monto_cargo,
+            "orden": next_orden,
+            "observacion": payload.observacion,
+        }
+    ).scalar_one()
+
+    tot_plan = float(db.execute(
+        text("SELECT COALESCE(SUM(monto), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+        {"pid": plan_id}
+    ).scalar() or 0)
+    tot_pagado = float(db.execute(
+        text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+        {"pid": plan_id}
+    ).scalar() or 0)
+    tot_beca = float(db.execute(
+        text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+        {"pid": plan_id}
+    ).scalar() or 0)
+
+    saldo = max(0.0, tot_plan - tot_beca - tot_pagado)
+    estado_plan = "PAGADO" if saldo <= 0.005 else ("PARCIAL" if tot_pagado > 0 or tot_beca > 0 else "PENDIENTE")
+
+    db.execute(
+        text("""
+            UPDATE sgetecba.planes_pago_estudiante
+            SET total_plan = :tot_plan, total_pagado = :tot_pagado, total_beca = :tot_beca,
+                saldo = :saldo, estado = :estado, actualizado_en = now()
+            WHERE id = :pid
+        """),
+        {
+            "tot_plan": tot_plan,
+            "tot_pagado": tot_pagado,
+            "tot_beca": tot_beca,
+            "saldo": saldo,
+            "estado": estado_plan,
+            "pid": plan_id
+        }
+    )
+
+    resultado_pago = None
+
+    # Cobro inmediato opcional
+    if payload.cobrar_inmediato and payload.monto_a_cobrar and payload.monto_a_cobrar > 0:
+        monto_pagar = min(float(payload.monto_a_cobrar), monto_cargo)
+        grupo = f"REC-{date.today():%Y%m%d}-{plan_id:06d}-{uuid.uuid4().hex[:4].upper()}"
+        numero = f"{grupo}-1"
+        pago_id = db.execute(text("SELECT nextval('sgetecba.pagos_estudiante_id_seq')")).scalar_one()
+
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.pagos_estudiante
+                    (id, estudiante_id, matriculacion_id, plan_item_id, grupo_comprobante,
+                     concepto, descripcion, monto, metodo_pago, numero_recibo,
+                     fecha_pago, estado, observacion, total_plan, registrado_por_id)
+                VALUES
+                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :grupo,
+                     :concepto, :descripcion, :monto, :metodo, :numero,
+                     :fecha, 'REGISTRADO', :observacion, :total_plan, :registrado_por)
+            """),
+            {
+                "id": pago_id,
+                "estudiante_id": plan["estudiante_id"],
+                "matriculacion_id": plan["matriculacion_id"],
+                "plan_item_id": item_id,
+                "grupo": grupo,
+                "concepto": tipo,
+                "descripcion": descripcion,
+                "monto": monto_pagar,
+                "metodo": (payload.metodo_pago or "EFECTIVO").strip().upper(),
+                "numero": numero,
+                "fecha": date.today(),
+                "observacion": payload.observacion or f"Cobro de {descripcion}",
+                "total_plan": tot_plan,
+                "registrado_por": current_user["user_id"],
+            }
+        )
+
+        estado_item = "PAGADO" if monto_pagar >= monto_cargo - 0.005 else "PARCIAL"
+        db.execute(
+            text("""
+                UPDATE sgetecba.plan_pago_items
+                SET monto_pagado = :pagado, estado = :estado, actualizado_en = now()
+                WHERE id = :id
+            """),
+            {"pagado": monto_pagar, "estado": estado_item, "id": item_id}
+        )
+
+        tot_pagado += monto_pagar
+        saldo = max(0.0, tot_plan - tot_beca - tot_pagado)
+        estado_plan = "PAGADO" if saldo <= 0.005 else "PARCIAL"
+
+        db.execute(
+            text("""
+                UPDATE sgetecba.planes_pago_estudiante
+                SET total_pagado = :tot_pagado, saldo = :saldo, estado = :estado, actualizado_en = now()
+                WHERE id = :pid
+            """),
+            {"tot_pagado": tot_pagado, "saldo": saldo, "estado": estado_plan, "pid": plan_id}
+        )
+
+        resultado_pago = {
+            "pago_id": pago_id,
+            "numero_recibo": numero,
+            "grupo_comprobante": grupo,
+            "monto_pagado": monto_pagar,
+            "saldo_pendiente": max(0.0, monto_cargo - monto_pagar),
+        }
+
+    db.commit()
+
+    return {
+        "ok": True,
+        "item_id": item_id,
+        "descripcion": descripcion,
+        "monto": monto_cargo,
+        "total_plan": tot_plan,
+        "total_pagado": tot_pagado,
+        "saldo": saldo,
+        "pago": resultado_pago,
+        "mensaje": f"Se agregó '{descripcion}' al estado de cuenta con éxito."
+    }
+
+
+@router.post("/estudiantes/{estudiante_id}/obtener-o-crear-plan")
+def obtener_o_crear_plan_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Busca el plan activo del estudiante o crea uno base si aún no tenía para permitir registrar cargos."""
+    plan = db.execute(
+        text("SELECT id FROM sgetecba.planes_pago_estudiante WHERE estudiante_id = :eid AND eliminado_en IS NULL ORDER BY id DESC LIMIT 1"),
+        {"eid": estudiante_id}
+    ).mappings().first()
+    if plan:
+        return {"plan_id": plan["id"], "creado": False}
+
+    mat = db.execute(
+        text("""
+            SELECT m.id AS matriculacion_id, m.carrera_id, m.periodo_academico_id
+            FROM sgetecba.matriculaciones m
+            WHERE m.estudiante_id = :eid AND m.eliminado_en IS NULL
+            ORDER BY m.id DESC LIMIT 1
+        """),
+        {"eid": estudiante_id}
+    ).mappings().first()
+
+    plan_id = db.execute(
+        text("""
+            INSERT INTO sgetecba.planes_pago_estudiante
+                (estudiante_id, matriculacion_id, periodo_academico_id, carrera_id,
+                 total_plan, total_inicial, total_colegiatura, anticipo_aplicado,
+                 total_pagado, total_beca, saldo, estado, observacion, generado_por_id)
+            VALUES
+                (:eid, :mat_id, :per_id, :car_id, 0, 0, 0, 0, 0, 0, 0, 'PENDIENTE',
+                 'Plan creado automáticamente para Otros Ingresos / Cobros', :gen_id)
+            RETURNING id
+        """),
+        {
+            "eid": estudiante_id,
+            "mat_id": mat["matriculacion_id"] if mat else None,
+            "per_id": mat["periodo_academico_id"] if mat else None,
+            "car_id": mat["carrera_id"] if mat else None,
+            "gen_id": current_user["user_id"],
+        }
+    ).scalar_one()
+    db.commit()
+    return {"plan_id": plan_id, "creado": True}
+
+
+@router.get("/planes/{plan_id}/pagos")
+def historial_pagos_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> list[dict]:
+    rows = db.execute(
+        text("""
+            SELECT
+                p.id, p.fecha_pago, p.concepto, p.descripcion, p.monto,
+                p.metodo_pago, p.numero_recibo, p.observacion, p.creado_en,
+                p.grupo_comprobante,
+                u.nombre_completo AS registrado_por_nombre
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.plan_pago_items i ON i.id = p.plan_item_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = p.registrado_por_id
+            WHERE i.plan_id = :id AND p.eliminado_en IS NULL
+            ORDER BY p.fecha_pago DESC, p.id DESC
+        """),
+        {"id": plan_id},
+    ).mappings().all()
+    return [
+        {
+            **dict(r),
+            "monto": float(r["monto"] or 0),
+        }
+        for r in rows
+    ]
+
+
+@router.delete("/estudiantes/{estudiante_id}/pagos-anticipos")
+def eliminar_pagos_anticipos_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Elimina todos los pagos previos / anticipos de un estudiante para evitar que alteren el plan de pagos."""
+    # 1. Soft-delete all active payments for this student
+    updated = db.execute(
+        text("""
+            UPDATE sgetecba.pagos_estudiante
+            SET eliminado_en = now()
+            WHERE estudiante_id = :eid AND eliminado_en IS NULL
+            RETURNING id
+        """),
+        {"eid": estudiante_id},
+    ).fetchall()
+
+    # 2. Reset any plans of this student to clean state
+    planes = db.execute(
+        text("""
+            SELECT id, total_plan FROM sgetecba.planes_pago_estudiante
+            WHERE estudiante_id = :eid AND eliminado_en IS NULL
+        """),
+        {"eid": estudiante_id},
+    ).mappings().all()
+
+    for p in planes:
+        db.execute(
+            text("""
+                UPDATE sgetecba.plan_pago_items
+                SET monto_pagado = 0, estado = 'PENDIENTE', actualizado_en = now()
+                WHERE plan_id = :pid
+            """),
+            {"pid": p["id"]},
+        )
+        db.execute(
+            text("""
+                UPDATE sgetecba.planes_pago_estudiante
+                SET anticipo_aplicado = 0, total_pagado = 0, saldo = total_plan, estado = 'PENDIENTE', actualizado_en = now()
+                WHERE id = :pid
+            """),
+            {"pid": p["id"]},
+        )
+
+    # 3. Reset matriculacion estado_pago if applicable
+    db.execute(
+        text("""
+            UPDATE sgetecba.matriculaciones
+            SET estado_pago_id = (SELECT id FROM sgetecba.estados_pago WHERE codigo = 'PENDIENTE' LIMIT 1),
+                actualizado_en = now()
+            WHERE estudiante_id = :eid AND eliminado_en IS NULL
+        """),
+        {"eid": estudiante_id},
+    )
+
+    db.commit()
+    return {
+        "ok": True,
+        "mensaje": f"Se eliminaron {len(updated)} pago(s)/anticipo(s) del estudiante.",
+        "eliminados": len(updated),
+    }
+
+
+@router.delete("/planes/{plan_id}/anticipo")
+def eliminar_anticipo_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Elimina el anticipo aplicado a un plan de pagos y restablece el saldo limpio."""
+    plan = db.execute(
+        text("""
+            SELECT id, estudiante_id, anticipo_aplicado, total_plan, total_pagado, total_beca
+            FROM sgetecba.planes_pago_estudiante
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": plan_id},
+    ).mappings().first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    anticipo = float(plan["anticipo_aplicado"] or 0)
+
+    # Soft-delete unlinked anticipos for this student
+    db.execute(
+        text("""
+            UPDATE sgetecba.pagos_estudiante
+            SET eliminado_en = now()
+            WHERE estudiante_id = :eid 
+              AND plan_item_id IS NULL 
+              AND eliminado_en IS NULL
+        """),
+        {"eid": plan["estudiante_id"]},
+    )
+
+    # Recalculate plan totals from remaining items
+    total_pagado = db.execute(
+        text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
+    total_pagado = float(total_pagado)
+    total_beca = db.execute(
+        text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
+    total_beca = float(total_beca)
+    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado)
+    if saldo <= 0.005:
+        estado = "PAGADO" if total_pagado > 0 else "CUBIERTO_BECA"
+    elif total_pagado > 0 or total_beca > 0:
+        estado = "PARCIAL"
+    else:
+        estado = "PENDIENTE"
+
+    db.execute(
+        text("""
+            UPDATE sgetecba.planes_pago_estudiante
+            SET anticipo_aplicado = 0,
+                total_pagado = :pagado,
+                total_beca = :beca,
+                saldo = :saldo,
+                estado = :estado,
+                actualizado_en = now()
+            WHERE id = :id
+        """),
+        {"pagado": total_pagado, "beca": total_beca, "saldo": saldo, "estado": estado, "id": plan_id},
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "mensaje": f"Se eliminó el anticipo aplicado de Bs {anticipo:.2f} y se restableció el plan.",
+    }
+
+
+@router.delete("/pagos/{pago_id}")
+def eliminar_pago_individual(
+    pago_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Elimina un pago o anticipo específico y recalcula el plan correspondiente si correspondía a un ítem."""
+    pago = db.execute(
+        text("""
+            SELECT id, estudiante_id, plan_item_id, monto, numero_recibo
+            FROM sgetecba.pagos_estudiante
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": pago_id},
+    ).mappings().first()
+    if not pago:
+        raise HTTPException(status_code=404, detail="Pago no encontrado.")
+
+    db.execute(
+        text("UPDATE sgetecba.pagos_estudiante SET eliminado_en = now() WHERE id = :id"),
+        {"id": pago_id},
+    )
+
+    if pago["plan_item_id"]:
+        item = db.execute(
+            text("SELECT id, plan_id, monto, monto_pagado, monto_beca FROM sgetecba.plan_pago_items WHERE id = :id"),
+            {"id": pago["plan_item_id"]},
+        ).mappings().first()
+        if item:
+            nuevo_pagado = max(0.0, float(item["monto_pagado"] or 0) - float(pago["monto"]))
+            monto_item = float(item["monto"] or 0)
+            monto_beca = float(item["monto_beca"] or 0)
+            if monto_beca >= monto_item - 0.005:
+                nuevo_estado = "CUBIERTO_BECA"
+            elif nuevo_pagado >= monto_item - monto_beca - 0.005:
+                nuevo_estado = "PAGADO"
+            elif nuevo_pagado > 0 or monto_beca > 0:
+                nuevo_estado = "PARCIAL"
+            else:
+                nuevo_estado = "PENDIENTE"
+            db.execute(
+                text("""
+                    UPDATE sgetecba.plan_pago_items
+                    SET monto_pagado = :pagado, estado = :estado, actualizado_en = now()
+                    WHERE id = :id
+                """),
+                {"pagado": nuevo_pagado, "estado": nuevo_estado, "id": item["id"]},
+            )
+            plan_id = item["plan_id"]
+            tot_pagado = db.execute(
+                text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+                {"pid": plan_id},
+            ).scalar() or 0
+            tot_pagado = float(tot_pagado)
+            tot_beca = db.execute(
+                text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+                {"pid": plan_id},
+            ).scalar() or 0
+            tot_beca = float(tot_beca)
+            plan_row = db.execute(
+                text("SELECT total_plan FROM sgetecba.planes_pago_estudiante WHERE id = :pid"),
+                {"pid": plan_id},
+            ).mappings().first()
+            if plan_row:
+                tot_plan = float(plan_row["total_plan"] or 0)
+                saldo = max(0.0, tot_plan - tot_beca - tot_pagado)
+                if saldo <= 0.005:
+                    plan_estado = "PAGADO" if tot_pagado > 0 else "CUBIERTO_BECA"
+                elif tot_pagado > 0 or tot_beca > 0:
+                    plan_estado = "PARCIAL"
+                else:
+                    plan_estado = "PENDIENTE"
+                db.execute(
+                    text("""
+                        UPDATE sgetecba.planes_pago_estudiante
+                        SET total_pagado = :pagado, total_beca = :beca, saldo = :saldo,
+                            estado = :estado, actualizado_en = now()
+                        WHERE id = :pid
+                    """),
+                    {"pagado": tot_pagado, "beca": tot_beca, "saldo": saldo, "estado": plan_estado, "pid": plan_id},
+                )
+
+    db.commit()
+    return {"ok": True, "mensaje": f"Pago {pago['numero_recibo']} eliminado correctamente."}
+
+
+@router.delete("/planes/{plan_id}")
+def eliminar_plan_pago(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Elimina completamente un plan de pagos y sus pagos asociados."""
+    plan = db.execute(
+        text("SELECT id, estudiante_id FROM sgetecba.planes_pago_estudiante WHERE id = :id AND eliminado_en IS NULL"),
+        {"id": plan_id},
+    ).mappings().first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    # Soft-delete payments linked to items of this plan
+    db.execute(
+        text("""
+            UPDATE sgetecba.pagos_estudiante
+            SET eliminado_en = now()
+            WHERE plan_item_id IN (SELECT id FROM sgetecba.plan_pago_items WHERE plan_id = :id)
+        """),
+        {"id": plan_id},
+    )
+
+    # Soft delete plan
+    db.execute(text("UPDATE sgetecba.planes_pago_estudiante SET eliminado_en = now() WHERE id = :id"), {"id": plan_id})
+
+    db.commit()
+    return {"ok": True, "mensaje": f"Plan #{plan_id} eliminado exitosamente."}
+
+
+@router.get("/comprobantes/{grupo_comprobante}/pdf")
+def descargar_comprobante_pago(
+    grupo_comprobante: str,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> Response:
+    rows = _pagos_de_grupo(db, grupo_comprobante)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Comprobante de pago no encontrado.")
+
+    plan = _plan_detail(db, int(rows[0]["plan_id"]))
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    datos = _datos_pdf_plan(plan, rows)
+    datos["grupo_comprobante"] = grupo_comprobante
+    datos["fecha_pago"] = _fmt_fecha(rows[0].get("fecha_pago"))
+    datos["hora_pago"] = _fmt_hora(rows[0].get("creado_en"))
+
+    from app.services.comprobante_pago_pdf import generar_comprobante_pago_pdf
+    contenido = generar_comprobante_pago_pdf(datos)
+    return Response(
+        content=contenido,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="Comprobante_{grupo_comprobante}.pdf"'},
+    )
+
+
+@router.get("/planes/{plan_id}/pagos/pdf")
+def descargar_historial_pagos_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> Response:
+    plan = _plan_detail(db, plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+    rows = _pagos_de_plan(db, plan_id)
+    if not rows:
+        raise HTTPException(status_code=404, detail="No hay pagos registrados para este plan.")
+
+    datos = _datos_pdf_plan(
+        plan,
+        rows,
+        generado_por=_nombre_usuario(db, current_user.get("user_id")),
+    )
+    from app.services.comprobante_pago_pdf import generar_reporte_pagos_pdf
+    contenido = generar_reporte_pagos_pdf(datos)
+    return Response(
+        content=contenido,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="Historial_Pagos_Plan_{plan_id}.pdf"'},
+    )
+
+
+@router.get("/planes/{plan_id}/pdf")
+def descargar_plan_pago_pdf(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> Response:
+    plan = _plan_detail(db, plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    estudiante = db.execute(
+        text("""
+            SELECT e.*, ee.nombre AS estado_estudiante
+            FROM sgetecba.estudiantes e
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE e.id = :id
+        """),
+        {"id": plan["estudiante_id"]},
+    ).mappings().first()
+
+    cargo_items = [i for i in plan["items"] if i["tipo"] != "CUOTA"]
+    cuotas_items = [i for i in plan["items"] if i["tipo"] == "CUOTA"]
+
+    def cargo_monto(tipo: str) -> float:
+        for item in cargo_items:
+            if item["tipo"] == tipo:
+                return float(item.get("monto") or 0)
+        return 0.0
+
+    cargos_pdf = [
+        {
+            "concepto": item.get("descripcion") or item["tipo"],
+            "base": float(item.get("monto") or 0),
+            "descuento": 0,
+            "monto": float(item.get("monto") or 0),
+            "monto_beca": float(item.get("monto_beca") or 0),
+            "monto_pagado": float(item.get("monto_pagado") or 0),
+            "estado": item.get("estado") or "PENDIENTE",
+        }
+        for item in cargo_items
+    ]
+
+    materias_pdf: list[dict[str, Any]] = []
+    if plan.get("matriculacion_id"):
+        materias_rows = db.execute(
+            text("""
+                SELECT
+                    a.codigo,
+                    a.nombre,
+                    na.nombre AS nivel_nombre,
+                    t.nombre  AS turno_nombre,
+                    g.nombre  AS grupo_nombre
+                FROM sgetecba.inscripciones i
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+                JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+                LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
+                LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+                LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+                WHERE i.matriculacion_id = :mid AND i.eliminado_en IS NULL
+                ORDER BY na.id NULLS LAST, a.nombre
+            """),
+            {"mid": plan["matriculacion_id"]},
+        ).mappings().all()
+        materias_pdf = [
+            {
+                "codigo": r["codigo"],
+                "nombre": r["nombre"],
+                "nivel": r["nivel_nombre"] or "",
+                "turno": r["turno_nombre"] or "",
+                "paralelo": r["grupo_nombre"] or "",
+            }
+            for r in materias_rows
+        ]
+
+    plan_pdf = {
+        "cant_materias": len(materias_pdf),
+        "total_pensum": len(materias_pdf),
+        "condicion": (
+            "ENFERMERÍA — TARIFA FIJA"
+            if "ENFERMER" in str(plan.get("carrera_nombre") or "").upper()
+            else "PLAN REGISTRADO"
+        ),
+        "cobrar_admision": any(i["tipo"] == "ADMISION" for i in cargo_items),
+        "admision_base": cargo_monto("ADMISION"),
+        "admision_descuento": 0,
+        "admision_neto": cargo_monto("ADMISION"),
+        "cobrar_matricula": any(i["tipo"] == "MATRICULA" for i in cargo_items),
+        "matricula_base": cargo_monto("MATRICULA"),
+        "matricula_descuento": 0,
+        "matricula_neto": cargo_monto("MATRICULA"),
+        "cobrar_practica": any(i["tipo"] == "PRACTICA" for i in cargo_items),
+        "practica_base": cargo_monto("PRACTICA"),
+        "practica_descuento": 0,
+        "practica_neto": cargo_monto("PRACTICA"),
+        "cobrar_graduacion": any(i["tipo"] == "GRADUACION" for i in cargo_items),
+        "graduacion_base": cargo_monto("GRADUACION"),
+        "graduacion_descuento": 0,
+        "graduacion_neto": cargo_monto("GRADUACION"),
+        "total_inicial": float(plan["total_inicial"] or 0),
+        "total_colegiatura": float(plan["total_colegiatura"] or 0),
+        "gran_total": float(plan["total_plan"] or 0),
+        "total_pagado": float(plan["total_pagado"] or 0),
+        "total_beca": float(plan.get("total_beca") or 0),
+        "anticipo_aplicado": float(plan["anticipo_aplicado"] or 0),
+        "saldo": float(plan["saldo"] or 0),
+        "estado": plan.get("estado") or "PENDIENTE",
+        "cuota_mensual": 0,
+        "observacion": plan.get("observacion"),
+    }
+    cuotas = []
+    for item in cuotas_items:
+        fecha = item.get("fecha_vencimiento")
+        if hasattr(fecha, "strftime"):
+            fecha_txt = fecha.strftime("%d/%m/%Y")
+            mes_txt = fecha.strftime("%d/%m/%Y")
+        else:
+            fecha_txt = str(fecha or "")
+            mes_txt = fecha_txt
+        monto = float(item.get("monto") or 0)
+        pagado = float(item.get("monto_pagado") or 0)
+        beca = float(item.get("monto_beca") or 0)
+        cuotas.append({
+            "nro": item.get("nro_cuota") or item["id"],
+            "concepto": item.get("descripcion") or "Cuota",
+            "fecha_vencimiento": fecha_txt,
+            "mes": mes_txt,
+            "monto": monto,
+            "monto_beca": beca,
+            "monto_pagado": pagado,
+            "saldo": max(0.0, monto - beca - pagado),
+            "estado": item.get("estado") or "PENDIENTE",
+        })
+    if cuotas:
+        plan_pdf["cuota_mensual"] = round(
+            sum(float(c["monto"]) for c in cuotas) / len(cuotas), 2
+        )
+
+    data = {
+        "estudiante": {
+            "nombre_completo": plan.get("nombre_completo"),
+            "cedula_identidad": plan.get("cedula_identidad"),
+            "codigo_estudiante": plan.get("codigo_estudiante"),
+            "telefono": (estudiante or {}).get("phone") if estudiante else None,
+            "correo": (estudiante or {}).get("correo") if estudiante else None,
+        },
+        "carrera": {"carrera_nombre": plan.get("carrera_nombre"), "regimen": "Regular"},
+        "periodo": {"nombre": plan.get("periodo_nombre"), "fecha_inicio": None, "fecha_fin": None},
+        "plan": plan_pdf,
+        "cargos": cargos_pdf,
+        "materias": materias_pdf,
+        "cuotas": cuotas,
+    }
+
+    from app.services.plan_pago_pdf import generar_plan_pago_pdf
+    contenido = generar_plan_pago_pdf(data)
+    return Response(
+        content=contenido,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="Plan_Pago_{plan_id}.pdf"'},
+    )
+
+
+@router.post("/registrar-cobro", response_model=ComprobanteCobroResponse, status_code=status.HTTP_201_CREATED)
+def registrar_cobro(
+    payload: RegistrarCobroPayload,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> ComprobanteCobroResponse:
+    # 1. Obtener datos del estudiante y carrera
+    estudiante = db.execute(
+        text("SELECT nombre_completo, cedula_identidad FROM sgetecba.estudiantes WHERE id = :id"),
+        {"id": payload.estudiante_id}
+    ).mappings().first()
+
+    carrera = db.execute(
+        text("SELECT nombre FROM sgetecba.carreras WHERE id = :id"),
+        {"id": payload.carrera_id}
+    ).mappings().first()
+
+    now = datetime.now()
+    numero_recibo = f"REC-{now.strftime('%Y%m%d')}-{payload.estudiante_id:04d}"
+
+    return ComprobanteCobroResponse(
+        ok=True,
+        numero_comprobante=numero_recibo,
+        fecha_emision=now.strftime("%d/%m/%Y %H:%M"),
+        estudiante_nombre=estudiante["nombre_completo"] if estudiante else "Estudiante",
+        cedula_identidad=estudiante["cedula_identidad"] if estudiante and estudiante["cedula_identidad"] else "S/CI",
+        carrera_nombre=carrera["nombre"] if carrera else "Carrera General",
+        concepto=payload.concepto,
+        metodo_pago=payload.metodo_pago,
+        monto_total=payload.monto_total,
+        total_materias_cobradas=len(payload.inscripcion_ids),
+        mensaje="Cobro registrado exitosamente en caja.",
+    )
+
+
+# ==========================================
+# MODALIDADES DE PAGO (OTRAS CARRERAS Y ARANCELES)
+# ==========================================
+
+class ModalidadPagoItem(BaseModel):
+    id: int
+    carrera: str
+    regimen: Optional[str] = None
+    modalidad_pago: Optional[str] = None
+    nro_cuotas: Optional[int] = None
+    costo_credito: Optional[float] = None
+    pago: float
+    observacion: Optional[str] = None
+    tomar_en_cuenta: Optional[str] = None
+    activo: bool
+
+class ModalidadPagoCreateUpdate(BaseModel):
+    carrera: str
+    regimen: Optional[str] = None
+    modalidad_pago: Optional[str] = None
+    nro_cuotas: Optional[int] = None
+    costo_credito: Optional[float] = None
+    pago: float
+    observacion: Optional[str] = None
+    tomar_en_cuenta: Optional[str] = None
+    activo: Optional[bool] = True
+
+@router.get("/modalidades-pago", response_model=List[ModalidadPagoItem])
+def listar_modalidades_pago(
+    search: Optional[str] = None,
+    regimen: Optional[str] = None,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> List[ModalidadPagoItem]:
+    """Lista todas las modalidades de pago y aranceles configurados."""
+    query_str = """
+        SELECT id, carrera, regimen, modalidad_pago, nro_cuotas, 
+               costo_credito, pago, observacion, tomar_en_cuenta, activo
+        FROM sgetecba.modalidades_pago
+        WHERE 1=1
+    """
+    params: dict[str, Any] = {}
+
+    if search:
+        query_str += " AND (carrera ILIKE :search OR observacion ILIKE :search)"
+        params["search"] = f"%{search}%"
+
+    if regimen:
+        query_str += " AND regimen = :regimen"
+        params["regimen"] = regimen
+
+    query_str += " ORDER BY id ASC"
+
+    rows = db.execute(text(query_str), params).mappings().fetchall()
+
+    return [
+        ModalidadPagoItem(
+            id=r["id"],
+            carrera=r["carrera"],
+            regimen=r["regimen"],
+            modalidad_pago=r["modalidad_pago"],
+            nro_cuotas=r["nro_cuotas"],
+            costo_credito=float(r["costo_credito"]) if r["costo_credito"] is not None else None,
+            pago=float(r["pago"]) if r["pago"] is not None else 0.0,
+            observacion=r["observacion"],
+            tomar_en_cuenta=r["tomar_en_cuenta"],
+            activo=r["activo"],
+        )
+        for r in rows
+    ]
+
+@router.post("/modalidades-pago", response_model=ModalidadPagoItem, status_code=status.HTTP_201_CREATED)
+def crear_modalidad_pago(
+    payload: ModalidadPagoCreateUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> ModalidadPagoItem:
+    """Crea una nueva modalidad de pago o concepto arancelario."""
+    row = db.execute(
+        text("""
+            INSERT INTO sgetecba.modalidades_pago
+            (carrera, regimen, modalidad_pago, nro_cuotas, costo_credito, pago, observacion, tomar_en_cuenta, activo)
+            VALUES (:carrera, :regimen, :modalidad_pago, :nro_cuotas, :costo_credito, :pago, :observacion, :tomar_en_cuenta, :activo)
+            RETURNING id, carrera, regimen, modalidad_pago, nro_cuotas, costo_credito, pago, observacion, tomar_en_cuenta, activo
+        """),
+        {
+            "carrera": payload.carrera,
+            "regimen": payload.regimen,
+            "modalidad_pago": payload.modalidad_pago,
+            "nro_cuotas": payload.nro_cuotas,
+            "costo_credito": payload.costo_credito,
+            "pago": payload.pago,
+            "observacion": payload.observacion,
+            "tomar_en_cuenta": payload.tomar_en_cuenta,
+            "activo": payload.activo if payload.activo is not None else True,
+        }
+    ).mappings().first()
+    db.commit()
+
+    return ModalidadPagoItem(
+        id=row["id"],
+        carrera=row["carrera"],
+        regimen=row["regimen"],
+        modalidad_pago=row["modalidad_pago"],
+        nro_cuotas=row["nro_cuotas"],
+        costo_credito=float(row["costo_credito"]) if row["costo_credito"] is not None else None,
+        pago=float(row["pago"]),
+        observacion=row["observacion"],
+        tomar_en_cuenta=row["tomar_en_cuenta"],
+        activo=row["activo"],
+    )
+
+@router.put("/modalidades-pago/{id}", response_model=ModalidadPagoItem)
+def actualizar_modalidad_pago(
+    id: int,
+    payload: ModalidadPagoCreateUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> ModalidadPagoItem:
+    """Actualiza una modalidad de pago existente."""
+    row = db.execute(
+        text("""
+            UPDATE sgetecba.modalidades_pago
+            SET carrera = :carrera,
+                regimen = :regimen,
+                modalidad_pago = :modalidad_pago,
+                nro_cuotas = :nro_cuotas,
+                costo_credito = :costo_credito,
+                pago = :pago,
+                observacion = :observacion,
+                tomar_en_cuenta = :tomar_en_cuenta,
+                activo = :activo,
+                actualizado_en = CURRENT_TIMESTAMP
+            WHERE id = :id
+            RETURNING id, carrera, regimen, modalidad_pago, nro_cuotas, costo_credito, pago, observacion, tomar_en_cuenta, activo
+        """),
+        {
+            "id": id,
+            "carrera": payload.carrera,
+            "regimen": payload.regimen,
+            "modalidad_pago": payload.modalidad_pago,
+            "nro_cuotas": payload.nro_cuotas,
+            "costo_credito": payload.costo_credito,
+            "pago": payload.pago,
+            "observacion": payload.observacion,
+            "tomar_en_cuenta": payload.tomar_en_cuenta,
+            "activo": payload.activo if payload.activo is not None else True,
+        }
+    ).mappings().first()
+
+    if not row:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Modalidad de pago no encontrada")
+
+    db.commit()
+
+    return ModalidadPagoItem(
+        id=row["id"],
+        carrera=row["carrera"],
+        regimen=row["regimen"],
+        modalidad_pago=row["modalidad_pago"],
+        nro_cuotas=row["nro_cuotas"],
+        costo_credito=float(row["costo_credito"]) if row["costo_credito"] is not None else None,
+        pago=float(row["pago"]),
+        observacion=row["observacion"],
+        tomar_en_cuenta=row["tomar_en_cuenta"],
+        activo=row["activo"],
+    )
+
+
+@router.post("/plan-pago/pdf")
+def descargar_plan_pago_pdf(
+    payload: dict,
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> Response:
+    """Genera y descarga el PDF oficial del Plan de Pagos / Kardex con el logo de TECBA."""
+    from app.services.plan_pago_pdf import generar_plan_pago_pdf
+
+    pdf_bytes = generar_plan_pago_pdf(payload)
+    est = payload.get("estudiante", {})
+    codigo = est.get("codigo_estudiante", "EST")
+    nombre_archivo = f"Plan_Pago_{codigo}.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre_archivo}"',
+        },
+    )
+
+
+@router.get("/reporte-morosidad")
+def reporte_morosidad(
+    carrera_id: Optional[int] = Query(default=None),
+    turno_id: Optional[int] = Query(default=None),
+    mes: Optional[int] = Query(default=None, ge=1, le=12),
+    anio: Optional[int] = Query(default=None),
+    nivel_atraso: Optional[str] = Query(default=None, description="LEVE (1), MEDIA (2), SEVERA (3+)"),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Reporte detallado de morosidad con filtros por carrera, turno, mes/año y nivel de atraso."""
+    sql = """
+        SELECT 
+            e.id AS estudiante_id,
+            e.nombre_completo,
+            e.cedula_identidad,
+            COALESCE(e.apoderado_telefono, e.referencia_telefono, '—') AS telefono,
+            c.id AS carrera_id,
+            c.nombre AS carrera_nombre,
+            t.id AS turno_id,
+            t.nombre AS turno_nombre,
+            p.id AS plan_id,
+            p.total_plan,
+            p.total_pagado,
+            p.saldo,
+            COUNT(i.id) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)) AS cuotas_vencidas,
+            COALESCE(SUM(i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0)) 
+                     FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)), 0) AS monto_mora,
+            json_agg(
+                json_build_object(
+                    'item_id', i.id,
+                    'descripcion', i.descripcion,
+                    'nro_cuota', i.nro_cuota,
+                    'fecha_vencimiento', i.fecha_vencimiento,
+                    'monto', i.monto,
+                    'saldo_item', (i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0)),
+                    'estado', i.estado
+                ) ORDER BY i.orden, i.id
+            ) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)) AS items_mora
+        FROM sgetecba.planes_pago_estudiante p
+        JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+        LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+        LEFT JOIN sgetecba.matriculaciones m ON m.id = p.matriculacion_id
+        LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+        JOIN sgetecba.plan_pago_items i ON i.plan_id = p.id
+        WHERE p.eliminado_en IS NULL AND e.eliminado_en IS NULL
+    """
+    params: dict[str, Any] = {}
+
+    if carrera_id is not None:
+        sql += " AND p.carrera_id = :carrera_id"
+        params["carrera_id"] = int(carrera_id)
+
+    if turno_id is not None:
+        sql += " AND m.turno_id = :turno_id"
+        params["turno_id"] = int(turno_id)
+
+    sql += """
+        GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.apoderado_telefono, e.referencia_telefono, c.id, c.nombre, t.id, t.nombre, p.id, p.total_plan, p.total_pagado, p.saldo
+        HAVING COUNT(i.id) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)) > 0
+    """
+
+    rows = db.execute(text(sql), params).mappings().all()
+
+    items = []
+    total_deuda_general = 0.0
+
+    for r in rows:
+        vencidas = int(r["cuotas_vencidas"] or 0)
+        monto_mora = float(r["monto_mora"] or 0)
+        items_mora = r["items_mora"] or []
+
+        # Filtro opcional por mes o año en las cuotas vencidas
+        if mes or anio:
+            cumple_fecha = False
+            for it in items_mora:
+                fv = it.get("fecha_vencimiento")
+                if fv:
+                    try:
+                        # fv puede ser date o str YYYY-MM-DD
+                        f_str = str(fv)
+                        f_year = int(f_str[:4])
+                        f_month = int(f_str[5:7])
+                        if mes and anio and f_month == mes and f_year == anio:
+                            cumple_fecha = True
+                            break
+                        elif mes and not anio and f_month == mes:
+                            cumple_fecha = True
+                            break
+                        elif anio and not mes and f_year == anio:
+                            cumple_fecha = True
+                            break
+                    except Exception:
+                        pass
+            if not cumple_fecha:
+                continue
+
+        # Nivel de atraso
+        if vencidas == 1:
+            cat = "LEVE"
+            cat_label = "1 Mes (Leve)"
+        elif vencidas == 2:
+            cat = "MEDIA"
+            cat_label = "2 Meses (Media)"
+        else:
+            cat = "SEVERA"
+            cat_label = "3+ Meses (Crítica)"
+
+        if nivel_atraso and nivel_atraso.upper() != cat:
+            continue
+
+        total_deuda_general += monto_mora
+        items.append({
+            "estudiante_id": r["estudiante_id"],
+            "nombre_completo": r["nombre_completo"],
+            "cedula_identidad": r["cedula_identidad"],
+            "telefono": r["telefono"],
+            "carrera_id": r["carrera_id"],
+            "carrera_nombre": r["carrera_nombre"] or "Sin carrera",
+            "turno_id": r["turno_id"],
+            "turno_nombre": r["turno_nombre"] or "Sin turno",
+            "plan_id": r["plan_id"],
+            "total_plan": float(r["total_plan"] or 0),
+            "total_pagado": float(r["total_pagado"] or 0),
+            "saldo_plan": float(r["saldo"] or 0),
+            "cuotas_vencidas": vencidas,
+            "monto_mora": monto_mora,
+            "nivel_atraso": cat,
+            "nivel_atraso_label": cat_label,
+            "cuotas_detalle": items_mora,
+        })
+
+    # Resumen agrupado para indicadores
+    carreras_mora = {}
+    turnos_mora = {}
+    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0}
+
+    for it in items:
+        car = it["carrera_nombre"]
+        carreras_mora[car] = carreras_mora.get(car, 0.0) + it["monto_mora"]
+
+        tur = it["turno_nombre"]
+        turnos_mora[tur] = turnos_mora.get(tur, 0.0) + it["monto_mora"]
+
+        niveles_mora[it["nivel_atraso"]] = niveles_mora.get(it["nivel_atraso"], 0) + 1
+
+    return {
+        "total_estudiantes_mora": len(items),
+        "total_monto_mora": total_deuda_general,
+        "distribucion_niveles": niveles_mora,
+        "por_carrera": [{"carrera": k, "monto": v} for k, v in carreras_mora.items()],
+        "por_turno": [{"turno": k, "monto": v} for k, v in turnos_mora.items()],
+        "estudiantes": sorted(items, key=lambda x: x["monto_mora"], reverse=True),
+    }
+
+
+
