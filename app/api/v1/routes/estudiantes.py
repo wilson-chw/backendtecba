@@ -1,15 +1,17 @@
+import json
 import os
 import shutil
 from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.deps import require_roles
 from app.core.roles import (
     ACADEMIC_READ_ROLES,
@@ -37,6 +39,7 @@ from app.services.estudiantes_excel import (
     exportar_estudiantes_excel,
     generar_plantilla_estudiantes,
     importar_estudiantes_excel,
+    importar_estudiantes_excel_stream,
 )
 from app.services.estudiantes_identificadores import generar_identificadores
 from app.schemas.common import GeneroRead, PaginatedResponse
@@ -306,6 +309,77 @@ async def importar_estudiantes(
         allowed_role_codes=ACADEMIC_ROLE_CODES,
     )
     return resultado
+
+
+@router.post("/importar-excel-progreso")
+async def importar_estudiantes_progreso(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> StreamingResponse:
+    """Importa estudiantes transmitiendo el progreso en tiempo real fila por fila (NDJSON)."""
+    nombre = file.filename or ""
+    if not nombre.lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El archivo debe ser .xlsx generado desde el formato de estudiantes.",
+        )
+
+    contenido = await file.read()
+    if len(contenido) > 20 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="El archivo supera el límite de 20 MB.",
+        )
+
+    user_id = current_user["user_id"]
+
+    def generador_progreso():
+        db = SessionLocal()
+        try:
+            ultimo_resultado = None
+            for linea in importar_estudiantes_excel_stream(
+                db=db,
+                file_bytes=contenido,
+                registrado_por_id=user_id,
+            ):
+                try:
+                    payload = json.loads(linea)
+                    if payload.get("tipo") == "fin":
+                        ultimo_resultado = payload.get("resultado")
+                except Exception:
+                    pass
+                yield linea
+
+            if ultimo_resultado:
+                emit_entity_event(
+                    entity="estudiante",
+                    action="imported",
+                    record_id="importacion-excel",
+                    user_id=user_id,
+                    module="estudiantes",
+                    payload={
+                        "creados": ultimo_resultado.get("creados", 0),
+                        "omitidos": ultimo_resultado.get("omitidos", 0),
+                    },
+                    related_modules=["dashboard", "estudiantes"],
+                    allowed_role_codes=ACADEMIC_ROLE_CODES,
+                )
+        except Exception as exc:
+            yield json.dumps({
+                "tipo": "error",
+                "error": f"Error general durante la importación: {exc}",
+            }, ensure_ascii=False) + "\n"
+        finally:
+            db.close()
+
+    return StreamingResponse(
+        generador_progreso(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.delete("/limpiar-datos", status_code=status.HTTP_200_OK)

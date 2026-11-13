@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN
+from app.core.roles import ACADEMIC_READ_ROLES, CATALOG_READ_ROLES, ROLE_ADMIN
 from app.schemas.common import (
     CatalogoItemRead,
     OfertaAsignaturaCreate,
@@ -19,8 +19,9 @@ from app.schemas.common import (
 
 router = APIRouter()
 
-_ROLES       = ACADEMIC_READ_ROLES
-_ROLES_ADMIN = (ROLE_ADMIN,)
+_ROLES         = ACADEMIC_READ_ROLES
+_ROLES_CATALOG = CATALOG_READ_ROLES
+_ROLES_ADMIN   = (ROLE_ADMIN,)
 
 _SELECT_OFERTA = """
     SELECT
@@ -63,7 +64,7 @@ _SELECT_OFERTA = """
 @router.get("/catalogos/niveles", response_model=list[CatalogoItemRead])
 def get_niveles(
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES)),
+    _: dict = Depends(require_roles(*_ROLES_CATALOG)),
 ) -> list[CatalogoItemRead]:
     rows = db.execute(
         text("SELECT id, nombre FROM sgetecba.niveles_academicos ORDER BY id")
@@ -74,7 +75,7 @@ def get_niveles(
 @router.get("/catalogos/turnos", response_model=list[CatalogoItemRead])
 def get_turnos(
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES)),
+    _: dict = Depends(require_roles(*_ROLES_CATALOG)),
 ) -> list[CatalogoItemRead]:
     rows = db.execute(
         text("SELECT id, nombre FROM sgetecba.turnos ORDER BY id")
@@ -85,7 +86,7 @@ def get_turnos(
 @router.get("/catalogos/grupos", response_model=list[CatalogoItemRead])
 def get_grupos(
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES)),
+    _: dict = Depends(require_roles(*_ROLES_CATALOG)),
 ) -> list[CatalogoItemRead]:
     rows = db.execute(
         text("SELECT id, nombre FROM sgetecba.grupos ORDER BY id")
@@ -96,7 +97,7 @@ def get_grupos(
 @router.get("/catalogos/motivos-abandono", response_model=list[CatalogoItemRead])
 def get_motivos_abandono(
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES)),
+    _: dict = Depends(require_roles(*_ROLES_CATALOG)),
 ) -> list[CatalogoItemRead]:
     rows = db.execute(
         text("SELECT id, nombre FROM sgetecba.motivos_abandono WHERE activo = true ORDER BY id")
@@ -106,7 +107,7 @@ def get_motivos_abandono(
 @router.get("/catalogos/modalidades", response_model=list[CatalogoItemRead])
 def get_modalidades(
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES)),
+    _: dict = Depends(require_roles(*_ROLES_CATALOG)),
 ) -> list[CatalogoItemRead]:
     rows = db.execute(
         text("SELECT id, nombre FROM sgetecba.modalidades_academicas ORDER BY id")

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import unicodedata
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Generator
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -516,9 +517,9 @@ def _header_lookup() -> dict[str, str]:
     return lookup
 
 
-def importar_estudiantes_excel(
+def importar_estudiantes_excel_stream(
     db: Session, file_bytes: bytes, registrado_por_id: int | None
-) -> dict[str, Any]:
+) -> Generator[str, None, None]:
     try:
         wb = load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
     except Exception as exc:
@@ -580,18 +581,24 @@ def importar_estudiantes_excel(
             return default
         return resolved
 
+    # Filtramos filas con datos reales para calcular el total exacto de antemano
+    filas_con_indice = [
+        (idx, r) for idx, r in enumerate(rows_iter, start=2)
+        if r and any(cell not in (None, "") for cell in r)
+    ]
+    total = len(filas_con_indice)
+    yield json.dumps({"tipo": "inicio", "total": total}, ensure_ascii=False) + "\n"
+
     creados = 0
     errores: list[str] = []
-    total = 0
 
-    for row_index, row in enumerate(rows_iter, start=2):
-        if not row or not any(cell not in (None, "") for cell in row):
-            continue
-        total += 1
+    for progreso_idx, (row_index, row) in enumerate(filas_con_indice, start=1):
+        cedula = _text(valor(row, "cedula_identidad")) or ""
+        nombres = _text(valor(row, "nombres")) or ""
+        apellido_paterno = _text(valor(row, "apellido_paterno")) or ""
+        nombre_completo = f"{nombres} {apellido_paterno}".strip() or "Estudiante sin nombre"
+
         try:
-            cedula = _text(valor(row, "cedula_identidad"))
-            nombres = _text(valor(row, "nombres"))
-            apellido_paterno = _text(valor(row, "apellido_paterno"))
             if not cedula:
                 raise ValueError("La cédula de identidad es obligatoria.")
             if not nombres:
@@ -680,26 +687,109 @@ def importar_estudiantes_excel(
             )
             create_estudiante(db, data, registrador_fila or registrado_por_id)
             creados += 1
+
+            yield json.dumps({
+                "tipo": "progreso",
+                "actual": progreso_idx,
+                "total": total,
+                "estudiante": nombre_completo,
+                "ci": cedula,
+                "exito": True,
+                "creados": creados,
+                "omitidos": len(errores),
+            }, ensure_ascii=False) + "\n"
+
         except ValueError as exc:
             db.rollback()
-            errores.append(f"Fila {row_index}: {exc}")
+            msg = f"Fila {row_index}: {exc}"
+            errores.append(msg)
+            yield json.dumps({
+                "tipo": "progreso",
+                "actual": progreso_idx,
+                "total": total,
+                "estudiante": nombre_completo,
+                "ci": cedula,
+                "exito": False,
+                "error": msg,
+                "creados": creados,
+                "omitidos": len(errores),
+            }, ensure_ascii=False) + "\n"
+
         except ValidationError as exc:
             db.rollback()
             primer_error = exc.errors()[0] if exc.errors() else {}
-            errores.append(f"Fila {row_index}: dato inválido ({primer_error.get('msg', 'revisá el formato')}).")
+            msg = f"Fila {row_index}: dato inválido ({primer_error.get('msg', 'revisá el formato')})."
+            errores.append(msg)
+            yield json.dumps({
+                "tipo": "progreso",
+                "actual": progreso_idx,
+                "total": total,
+                "estudiante": nombre_completo,
+                "ci": cedula,
+                "exito": False,
+                "error": msg,
+                "creados": creados,
+                "omitidos": len(errores),
+            }, ensure_ascii=False) + "\n"
+
         except IntegrityError:
             db.rollback()
-            errores.append(
-                f"Fila {row_index}: cédula o código de estudiante duplicado en la base de datos."
-            )
+            msg = f"Fila {row_index}: cédula o código de estudiante duplicado en la base de datos."
+            errores.append(msg)
+            yield json.dumps({
+                "tipo": "progreso",
+                "actual": progreso_idx,
+                "total": total,
+                "estudiante": nombre_completo,
+                "ci": cedula,
+                "exito": False,
+                "error": msg,
+                "creados": creados,
+                "omitidos": len(errores),
+            }, ensure_ascii=False) + "\n"
+
         except Exception as exc:
             db.rollback()
-            errores.append(f"Fila {row_index}: no se pudo guardar ({exc}).")
+            msg = f"Fila {row_index}: no se pudo guardar ({exc})."
+            errores.append(msg)
+            yield json.dumps({
+                "tipo": "progreso",
+                "actual": progreso_idx,
+                "total": total,
+                "estudiante": nombre_completo,
+                "ci": cedula,
+                "exito": False,
+                "error": msg,
+                "creados": creados,
+                "omitidos": len(errores),
+            }, ensure_ascii=False) + "\n"
 
-    return {
+    resultado_final = {
         "ok": len(errores) == 0,
         "total": total,
         "creados": creados,
         "omitidos": total - creados,
         "errores": errores[:100],
+    }
+    yield json.dumps({"tipo": "fin", "resultado": resultado_final}, ensure_ascii=False) + "\n"
+
+
+def importar_estudiantes_excel(
+    db: Session, file_bytes: bytes, registrado_por_id: int | None
+) -> dict[str, Any]:
+    ultimo_resultado = None
+    for linea in importar_estudiantes_excel_stream(db, file_bytes, registrado_por_id):
+        try:
+            dato = json.loads(linea)
+            if dato.get("tipo") == "fin":
+                ultimo_resultado = dato.get("resultado")
+        except Exception:
+            pass
+
+    return ultimo_resultado or {
+        "ok": False,
+        "total": 0,
+        "creados": 0,
+        "omitidos": 0,
+        "errores": ["No se pudo completar el procesamiento del archivo."],
     }

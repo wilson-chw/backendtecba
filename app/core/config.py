@@ -46,7 +46,12 @@ class Settings(BaseSettings):
     @property
     def sqlalchemy_database_uri(self) -> str:
         if self.database_url and "TU_PASSWORD" not in self.database_url and "CAMBIAR_AQUI" not in self.database_url:
-            return self.database_url
+            raw_url = self.database_url.strip()
+            if raw_url.startswith("postgres://"):
+                return raw_url.replace("postgres://", "postgresql+psycopg://", 1)
+            if raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+"):
+                return raw_url.replace("postgresql://", "postgresql+psycopg://", 1)
+            return raw_url
         password_part = f":{self.db_password}" if self.db_password else ""
         return f"postgresql+psycopg://{self.db_user}{password_part}@{self.db_host}:{self.db_port}/{self.db_name}"
 
