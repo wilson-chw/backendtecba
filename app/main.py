@@ -23,10 +23,23 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Detectar si la conexión es Local o a Servidor en la Nube
+    db_uri_lower = settings.sqlalchemy_database_uri.lower()
+    if "127.0.0.1" in db_uri_lower or "localhost" in db_uri_lower:
+        tipo_db = "🏠 BASE DE DATOS LOCAL (Tu equipo)"
+        es_local = True
+    elif "railway" in db_uri_lower or "switchyard" in db_uri_lower or "rlwy.net" in db_uri_lower:
+        tipo_db = "☁️ BASE DE DATOS SERVIDOR (Railway en la Nube)"
+        es_local = False
+    else:
+        tipo_db = f"🌐 BASE DE DATOS SERVIDOR ({settings.db_host})"
+        es_local = False
+
     # Logs informativos al iniciar el backend
     logger.info("======================================================")
     logger.info("🚀 SISTEMA SGE TECBA - INICIANDO BACKEND")
     logger.info(f"📌 Entorno: {settings.app_env.upper()} | Debug: {settings.app_debug}")
+    logger.info(f"📍 Destino BD: {tipo_db}")
     logger.info(f"📌 Esquema DB configurado: {settings.db_schema}")
     logger.info(f"📌 CORS Orígenes: {settings.cors_origins_list}")
 
@@ -36,7 +49,7 @@ async def lifespan(app: FastAPI):
             res = conn.execute(text("SELECT current_database(), current_schema(), version()")).fetchone()
             if res:
                 db_name, curr_schema, ver_str = res[0], res[1], res[2]
-                logger.info(f"✅ Conexión a Base de Datos EXITOSA -> BD: '{db_name}', Esquema activo: '{curr_schema}'")
+                logger.info(f"✅ Conexión EXITOSA a {tipo_db} -> BD: '{db_name}', Esquema activo: '{curr_schema}'")
                 logger.info(f"ℹ️ Motor: {ver_str.split()[0]} {ver_str.split()[1]}")
 
             # Verificar conteo de tablas básicas
@@ -47,7 +60,7 @@ async def lifespan(app: FastAPI):
             except Exception as e_tables:
                 logger.warning(f"⚠️ Las tablas de '{settings.db_schema}' aún no están creadas o no son accesibles: {e_tables}")
     except Exception as exc:
-        logger.error(f"❌ ERROR al conectar con la Base de Datos: {exc}")
+        logger.error(f"❌ ERROR al conectar con la Base de Datos ({tipo_db}): {exc}")
     logger.info("======================================================")
 
     yield
@@ -113,8 +126,17 @@ def test_db(db: Session = Depends(get_db)) -> dict:
         except Exception:
             pass
 
+        db_uri_lower = settings.sqlalchemy_database_uri.lower()
+        if "127.0.0.1" in db_uri_lower or "localhost" in db_uri_lower:
+            tipo_db = "Base de Datos Local (127.0.0.1)"
+        elif "railway" in db_uri_lower or "switchyard" in db_uri_lower or "rlwy.net" in db_uri_lower:
+            tipo_db = "Servidor en la Nube (Railway)"
+        else:
+            tipo_db = f"Servidor Remoto ({settings.db_host})"
+
         return {
             "status": "ok",
+            "tipo_conexion": tipo_db,
             "database": db_name,
             "schema": schema_name,
             "version": ver.split(",")[0],
