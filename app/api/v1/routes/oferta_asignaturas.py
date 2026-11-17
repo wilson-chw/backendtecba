@@ -211,20 +211,22 @@ def cargar_malla(
 
     periodo = db.execute(
         text("""
-            SELECT id FROM sgetecba.periodos_academicos
+            SELECT id, malla_id FROM sgetecba.periodos_academicos
             WHERE id = :id AND eliminado_en IS NULL
         """),
         {"id": payload.periodo_academico_id},
-    ).first()
+    ).mappings().first()
     if not periodo:
         raise HTTPException(status_code=404, detail="Período no encontrado.")
 
-    malla_id = db.execute(
-        text("""
-            SELECT id FROM sgetecba.mallas_curriculares
-            WHERE activo = TRUE ORDER BY id DESC LIMIT 1
-        """)
-    ).scalar()
+    malla_id = periodo["malla_id"]
+    if not malla_id:
+        malla_id = db.execute(
+            text("""
+                SELECT id FROM sgetecba.mallas_curriculares
+                WHERE activo = TRUE ORDER BY id DESC LIMIT 1
+            """)
+        ).scalar()
     if not malla_id:
         raise HTTPException(status_code=400, detail="No hay una malla curricular activa.")
 

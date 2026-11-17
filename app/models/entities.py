@@ -187,6 +187,7 @@ class PeriodoAcademico(Base):
     actual: Mapped[bool] = mapped_column(BOOLEAN, nullable=False, default=False)
     activo: Mapped[bool] = mapped_column(BOOLEAN, nullable=False, default=True)
     anio_pensum: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    malla_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     modalidad: Mapped["ModalidadAcademica | None"] = relationship(back_populates="periodos")
     ofertas_asignaturas: Mapped[list["OfertaAsignatura"]] = relationship(back_populates="periodo")

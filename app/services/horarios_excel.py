@@ -191,6 +191,16 @@ def exportar_plantilla_horarios(
 
     # 2. Agregar materias del Pensum que aún NO tienen horario para que el usuario las complete fácilmente
     if carrera_id:
+        # Obtener la malla configurada en el período o la malla activa
+        malla_periodo_id = db.execute(
+            text("SELECT malla_id FROM sgetecba.periodos_academicos WHERE id = :pid"),
+            {"pid": periodo_academico_id},
+        ).scalar()
+        if not malla_periodo_id:
+            malla_periodo_id = db.execute(
+                text("SELECT id FROM sgetecba.mallas_curriculares WHERE activo = true ORDER BY id DESC LIMIT 1")
+            ).scalar()
+
         materias_pensum = db.execute(
             text("""
                 SELECT
@@ -206,9 +216,13 @@ def exportar_plantilla_horarios(
                 WHERE p.carrera_id = :cid
                   AND p.eliminado_en IS NULL
                   AND a.eliminado_en IS NULL
+                  AND (
+                      p.malla_id = :mid
+                      OR p.malla_id IS NULL
+                  )
                 ORDER BY p.nivel_academico_id NULLS LAST, p.orden NULLS LAST, a.nombre
             """),
-            {"cid": carrera_id},
+            {"cid": carrera_id, "mid": malla_periodo_id},
         ).mappings().all()
 
         turno_default_nombre = "Mañana"
@@ -276,18 +290,25 @@ def exportar_plantilla_horarios(
     ws.add_data_validation(dv_dia)
     dv_dia.add("G2:G2000")
 
-    # Horas sugeridas en desplegable (Columnas H e I)
-    horas_sugeridas = "07:00,08:00,08:30,09:30,10:00,10:15,11:45,12:00,14:00,15:30,17:00,17:15,18:45,19:00,20:30,21:45,22:00"
-    dv_h_ini = DataValidation(type="list", formula1=f'"{horas_sugeridas}"', allow_blank=True)
-    dv_h_ini.showErrorMessage = False # Permite seleccionar del desplegable o escribir cualquier hora
-    dv_h_ini.prompt = "Seleccione o escriba la hora de inicio (HH:MM)"
+    # Horas institucionales oficiales TECBA (según períodos de turno configurados)
+    # Mañana: MAN-1 (08:30-10:00), CONT-1 (08:30-12:30), MAN-2 (10:15-11:45)
+    # Tarde:  CONT-2 (14:30-18:30), TAR-01 (15:30-17:00), TAR-2 (17:15-18:45)
+    # Noche:  CONT-3 (18:00-22:00), NOC-1 (19:00-20:30), NOC-2 (20:30-22:00)
+    horas_inicio_tecba = "08:30,10:15,14:30,15:30,17:15,18:00,19:00,20:30"
+    horas_fin_tecba = "10:00,11:45,12:30,17:00,18:30,18:45,20:30,22:00"
+
+    dv_h_ini = DataValidation(type="list", formula1=f'"{horas_inicio_tecba}"', allow_blank=True)
+    dv_h_ini.error = "Seleccione una hora de inicio oficial de TECBA"
+    dv_h_ini.errorTitle = "Hora Inicio inválida"
+    dv_h_ini.prompt = "Seleccione la hora de inicio oficial"
     dv_h_ini.promptTitle = "Hora Inicio"
     ws.add_data_validation(dv_h_ini)
     dv_h_ini.add("H2:H2000")
 
-    dv_h_fin = DataValidation(type="list", formula1=f'"{horas_sugeridas}"', allow_blank=True)
-    dv_h_fin.showErrorMessage = False # Permite seleccionar del desplegable o escribir cualquier hora
-    dv_h_fin.prompt = "Seleccione o escriba la hora de fin (HH:MM)"
+    dv_h_fin = DataValidation(type="list", formula1=f'"{horas_fin_tecba}"', allow_blank=True)
+    dv_h_fin.error = "Seleccione una hora de fin oficial de TECBA"
+    dv_h_fin.errorTitle = "Hora Fin inválida"
+    dv_h_fin.prompt = "Seleccione la hora de fin oficial"
     dv_h_fin.promptTitle = "Hora Fin"
     ws.add_data_validation(dv_h_fin)
     dv_h_fin.add("I2:I2000")
@@ -319,6 +340,34 @@ def exportar_plantilla_horarios(
 
     for col in [1, 3, 5, 6]:
         ws_cat.column_dimensions[get_column_letter(col)].width = 24
+
+    # Períodos y Horarios oficiales TECBA
+    ws_cat.cell(row=1, column=8, value="CÓDIGO").font = Font(bold=True, color=_NARANJA)
+    ws_cat.cell(row=1, column=9, value="TURNO / PERÍODO").font = Font(bold=True, color=_NARANJA)
+    ws_cat.cell(row=1, column=10, value="HORA INICIO").font = Font(bold=True, color=_NARANJA)
+    ws_cat.cell(row=1, column=11, value="HORA FIN").font = Font(bold=True, color=_NARANJA)
+
+    periodos_tecba = [
+        ("MAN-1", "Periodo 1 Mañana", "08:30", "10:00"),
+        ("CONT-1", "Periodo Continua mañana (Enfermería y rayos x)", "08:30", "12:30"),
+        ("MAN-2", "Periodo 2 Mañana", "10:15", "11:45"),
+        ("CONT-2", "Periodo Continuo Tarde (Enfermería y rayos x)", "14:30", "18:30"),
+        ("TAR-01", "Periodo 1 Tarde", "15:30", "17:00"),
+        ("TAR-2", "Periodo 2 Tarde", "17:15", "18:45"),
+        ("CONT-3", "Periodo Continuo Noche (Enfermería y rayos x)", "18:00", "22:00"),
+        ("NOC-1", "Periodo 1 Noche", "19:00", "20:30"),
+        ("NOC-2", "Periodo 2 Noche", "20:30", "22:00"),
+    ]
+    for idx, (cod, nom, hi, hf) in enumerate(periodos_tecba, start=2):
+        ws_cat.cell(row=idx, column=8, value=cod).font = _FONT_BODY
+        ws_cat.cell(row=idx, column=9, value=nom).font = _FONT_BODY
+        ws_cat.cell(row=idx, column=10, value=hi).font = _FONT_BODY
+        ws_cat.cell(row=idx, column=11, value=hf).font = _FONT_BODY
+
+    ws_cat.column_dimensions[get_column_letter(8)].width = 14
+    ws_cat.column_dimensions[get_column_letter(9)].width = 44
+    ws_cat.column_dimensions[get_column_letter(10)].width = 16
+    ws_cat.column_dimensions[get_column_letter(11)].width = 16
 
     ws.views.sheetView[0].showGridLines = True
     output = io.BytesIO()

@@ -143,6 +143,9 @@ class PeriodoAcademicoRead(BaseModel):
     actual: bool = False
     activo: bool = True
     anio_pensum: int | None = None
+    malla_id: int | None = None
+    malla_nombre: str | None = None
+    malla_codigo: str | None = None
 
 
 class PeriodoAcademicoCreate(BaseModel):
@@ -153,6 +156,7 @@ class PeriodoAcademicoCreate(BaseModel):
     fecha_fin: date | None = None
     actual: bool = False
     anio_pensum: int | None = None
+    malla_id: int | None = None
 
 
 class PeriodoAcademicoUpdate(BaseModel):
@@ -164,6 +168,7 @@ class PeriodoAcademicoUpdate(BaseModel):
     actual: bool | None = None
     activo: bool | None = None
     anio_pensum: int | None = None
+    malla_id: int | None = None
 
 
 class ModalidadAcademicaRead(BaseModel):

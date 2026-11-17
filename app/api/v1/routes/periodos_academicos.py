@@ -41,9 +41,13 @@ _SELECT_PERIODO = """
             ELSE p.activo
         END AS actual,
         p.activo,
-        p.anio_pensum
+        p.anio_pensum,
+        p.malla_id,
+        mc.nombre AS malla_nombre,
+        mc.codigo AS malla_codigo
     FROM sgetecba.periodos_academicos p
     LEFT JOIN sgetecba.modalidades_academicas m ON m.id = p.modalidad_academica_id
+    LEFT JOIN sgetecba.mallas_curriculares mc ON mc.id = p.malla_id
 """
 
 _WHERE_ACTIVO = """
@@ -126,6 +130,13 @@ def crear_periodo(
         {"codigo": data.codigo},
     ).mappings().first()
 
+    # Resolver malla curricular (usar la seleccionada o la malla activa vigente)
+    malla_id_asignada = data.malla_id
+    if not malla_id_asignada:
+        malla_id_asignada = db.execute(
+            text("SELECT id FROM sgetecba.mallas_curriculares WHERE activo = TRUE ORDER BY id DESC LIMIT 1")
+        ).scalar()
+
     if existe:
         if existe["eliminado_en"] is None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ya existe un período con ese código.")
@@ -138,6 +149,7 @@ def crear_periodo(
                     fecha_inicio = :fecha_inicio,
                     fecha_fin = :fecha_fin,
                     anio_pensum = :anio_pensum,
+                    malla_id = :malla_id,
                     activo = true,
                     eliminado_en = NULL,
                     actualizado_en = NOW()
@@ -150,6 +162,7 @@ def crear_periodo(
                 "fecha_inicio": data.fecha_inicio,
                 "fecha_fin": data.fecha_fin,
                 "anio_pensum": data.anio_pensum,
+                "malla_id": malla_id_asignada,
             },
         )
         db.commit()
@@ -159,9 +172,9 @@ def crear_periodo(
             row = db.execute(
                 text("""
                     INSERT INTO sgetecba.periodos_academicos
-                        (codigo, nombre, modalidad_academica_id, fecha_inicio, fecha_fin, anio_pensum, actual, activo, creado_en)
+                        (codigo, nombre, modalidad_academica_id, fecha_inicio, fecha_fin, anio_pensum, malla_id, actual, activo, creado_en)
                     VALUES
-                        (:codigo, :nombre, :modalidad_academica_id, :fecha_inicio, :fecha_fin, :anio_pensum, :actual, true, NOW())
+                        (:codigo, :nombre, :modalidad_academica_id, :fecha_inicio, :fecha_fin, :anio_pensum, :malla_id, :actual, true, NOW())
                     RETURNING id
                 """),
                 {
@@ -171,6 +184,7 @@ def crear_periodo(
                     "fecha_inicio": data.fecha_inicio,
                     "fecha_fin": data.fecha_fin,
                     "anio_pensum": data.anio_pensum,
+                    "malla_id": malla_id_asignada,
                     "actual": data.actual,
                 },
             ).mappings().first()
