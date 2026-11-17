@@ -159,17 +159,20 @@ def exportar_plantilla_horarios(
     materias_con_horario_ids: set[int] = set()
 
     for r in filas_existentes:
-        dia_nombre = DIAS_TEXT.get(int(r["dia_semana"])) if r["dia_semana"] is not None else ""
+        # Solo exportar filas que realmente tengan un horario asignado
+        if r["dia_semana"] is None:
+            continue
+
+        dia_nombre = DIAS_TEXT.get(int(r["dia_semana"])) or ""
         h_ini = _parse_time_str(r["hora_inicio"]) or ""
         h_fin = _parse_time_str(r["hora_fin"]) or ""
-        if r["dia_semana"] is not None:
-            materias_con_horario_ids.add(int(r["asignatura_id"]))
+        materias_con_horario_ids.add(int(r["asignatura_id"]))
 
         vals = [
             r["carrera_nombre"],
             r["nivel_nombre"],
-            r["turno_nombre"],
-            r["grupo_nombre"],
+            r["turno_nombre"] or "Mañana",
+            r["grupo_nombre"] or "A",
             r["codigo_asignatura"],
             r["asignatura_nombre"],
             dia_nombre,
@@ -182,8 +185,7 @@ def exportar_plantilla_horarios(
             cell = ws.cell(row=current_row, column=col_idx, value=val)
             cell.font = _FONT_BODY
             cell.border = _BORDER
-            if dia_nombre:
-                cell.fill = _FILL_EXISTENTE
+            cell.fill = _FILL_EXISTENTE
         current_row += 1
 
     # 2. Agregar materias del Pensum que aún NO tienen horario para que el usuario las complete fácilmente
@@ -295,34 +297,45 @@ def importar_horarios_excel_stream(
     if not header_row:
         raise ValueError("El archivo Excel está vacío o no contiene encabezados.")
 
-    # Mapeo de columnas
+    # Mapeo de columnas flexible y robusto (soporta plantilla exacta o variantes)
     col_map: dict[str, int] = {}
-    aliases = {
-        "carrera": "carrera",
-        "nivel": "nivel",
-        "semestre": "nivel",
-        "ano": "nivel",
-        "turno": "turno",
-        "grupo": "grupo",
-        "codigo": "codigo_asignatura",
-        "codigo asignatura": "codigo_asignatura",
-        "sigla": "codigo_asignatura",
-        "asignatura": "asignatura",
-        "materia": "asignatura",
-        "nombre de asignatura": "asignatura",
-        "dia": "dia",
-        "hora inicio": "hora_inicio",
-        "inicio": "hora_inicio",
-        "hora fin": "hora_fin",
-        "fin": "hora_fin",
-        "ci docente": "ci_docente",
-        "carnet": "ci_docente",
-        "docente": "docente",
-    }
     for idx, h in enumerate(header_row):
+        if not h:
+            continue
         norm_h = _norm(h)
-        if norm_h in aliases:
-            col_map[aliases[norm_h]] = idx
+        # 1. Coincidencia exacta con etiquetas estándar de COLUMNAS_HORARIO
+        matched = False
+        for key, label, _ in COLUMNAS_HORARIO:
+            if norm_h == _norm(label) or norm_h == _norm(key):
+                col_map[key] = idx
+                matched = True
+                break
+        if matched:
+            continue
+
+        # 2. Coincidencia por palabra clave o alias
+        if "carrera" in norm_h:
+            col_map.setdefault("carrera", idx)
+        elif "semestre" in norm_h or "ano" in norm_h or "nivel" in norm_h:
+            col_map.setdefault("nivel", idx)
+        elif "turno" in norm_h:
+            col_map.setdefault("turno", idx)
+        elif "grupo" in norm_h:
+            col_map.setdefault("grupo", idx)
+        elif "codigo" in norm_h or "sigla" in norm_h:
+            col_map.setdefault("codigo_asignatura", idx)
+        elif "asignatura" in norm_h or "materia" in norm_h:
+            col_map.setdefault("asignatura", idx)
+        elif "dia" in norm_h:
+            col_map.setdefault("dia", idx)
+        elif "hora inicio" in norm_h or "inicio" in norm_h:
+            col_map.setdefault("hora_inicio", idx)
+        elif "hora fin" in norm_h or "fin" in norm_h:
+            col_map.setdefault("hora_fin", idx)
+        elif "ci" in norm_h or "carnet" in norm_h or "cedula" in norm_h:
+            col_map.setdefault("ci_docente", idx)
+        elif "docente" in norm_h or "profesor" in norm_h:
+            col_map.setdefault("docente", idx)
 
     # Catálogos de BD
     carreras_db = db.execute(text("SELECT id, nombre, codigo, modalidad_academica_id FROM sgetecba.carreras")).mappings().all()
