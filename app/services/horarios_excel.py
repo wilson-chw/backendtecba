@@ -9,6 +9,7 @@ from typing import Any, Generator
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -224,13 +225,13 @@ def exportar_plantilla_horarios(
             vals = [
                 mp["carrera_nombre"],
                 mp["nivel_nombre"],
-                turno_default_nombre,
-                "A",
+                "", # Turno vacío por defecto (seleccionable con desplegable)
+                "", # Grupo vacío por defecto (seleccionable con desplegable)
                 mp["codigo_asignatura"],
                 mp["asignatura_nombre"],
-                "", # Día vacío para completar
-                "", # Hora inicio vacía
-                "", # Hora fin vacía
+                "", # Día vacío para completar (desplegable)
+                "", # Hora inicio vacía (desplegable)
+                "", # Hora fin vacía (desplegable)
                 "", # CI Docente vacío
                 "", # Nombre Docente vacío
             ]
@@ -240,7 +241,58 @@ def exportar_plantilla_horarios(
                 cell.border = _BORDER
             current_row += 1
 
-    # 3. Pestaña de Catálogos (Guía de referencia)
+    # 3. Validaciones de Datos desplegables para el usuario
+    # Turnos disponibles en desplegable (Columna C)
+    turnos_lista = db.execute(text("SELECT nombre FROM sgetecba.turnos WHERE activo = true ORDER BY id")).scalars().all()
+    if turnos_lista:
+        str_turnos = ",".join(str(t).strip() for t in turnos_lista)
+        dv_turno = DataValidation(type="list", formula1=f'"{str_turnos}"', allow_blank=True)
+        dv_turno.error = "Seleccione un turno válido de la lista"
+        dv_turno.errorTitle = "Turno inválido"
+        dv_turno.prompt = "Seleccione el turno"
+        dv_turno.promptTitle = "Turno"
+        ws.add_data_validation(dv_turno)
+        dv_turno.add("C2:C2000")
+
+    # Grupos disponibles en desplegable (Columna D)
+    grupos_lista = db.execute(text("SELECT nombre FROM sgetecba.grupos ORDER BY id")).scalars().all()
+    if grupos_lista:
+        str_grupos = ",".join(str(g).strip() for g in grupos_lista)
+        dv_grupo = DataValidation(type="list", formula1=f'"{str_grupos}"', allow_blank=True)
+        dv_grupo.error = "Seleccione un grupo de la lista"
+        dv_grupo.errorTitle = "Grupo inválido"
+        dv_grupo.prompt = "Seleccione el grupo"
+        dv_grupo.promptTitle = "Grupo"
+        ws.add_data_validation(dv_grupo)
+        dv_grupo.add("D2:D2000")
+
+    # Días permitidos en desplegable (Columna G)
+    dias_lista = "Lunes,Martes,Miércoles,Jueves,Viernes,Sábado,Domingo"
+    dv_dia = DataValidation(type="list", formula1=f'"{dias_lista}"', allow_blank=True)
+    dv_dia.error = "Seleccione un día válido (Lunes a Domingo)"
+    dv_dia.errorTitle = "Día inválido"
+    dv_dia.prompt = "Seleccione el día de clase"
+    dv_dia.promptTitle = "Día de la semana"
+    ws.add_data_validation(dv_dia)
+    dv_dia.add("G2:G2000")
+
+    # Horas sugeridas en desplegable (Columnas H e I)
+    horas_sugeridas = "07:00,08:00,08:30,09:30,10:00,10:15,11:45,12:00,14:00,15:30,17:00,17:15,18:45,19:00,20:30,21:45,22:00"
+    dv_h_ini = DataValidation(type="list", formula1=f'"{horas_sugeridas}"', allow_blank=True)
+    dv_h_ini.showErrorMessage = False # Permite seleccionar del desplegable o escribir cualquier hora
+    dv_h_ini.prompt = "Seleccione o escriba la hora de inicio (HH:MM)"
+    dv_h_ini.promptTitle = "Hora Inicio"
+    ws.add_data_validation(dv_h_ini)
+    dv_h_ini.add("H2:H2000")
+
+    dv_h_fin = DataValidation(type="list", formula1=f'"{horas_sugeridas}"', allow_blank=True)
+    dv_h_fin.showErrorMessage = False # Permite seleccionar del desplegable o escribir cualquier hora
+    dv_h_fin.prompt = "Seleccione o escriba la hora de fin (HH:MM)"
+    dv_h_fin.promptTitle = "Hora Fin"
+    ws.add_data_validation(dv_h_fin)
+    dv_h_fin.add("I2:I2000")
+
+    # 4. Pestaña de Catálogos (Guía de referencia)
     ws_cat = wb.create_sheet(title="Catalogos_Referencia")
     ws_cat.views.sheetView[0].showGridLines = True
 
@@ -279,6 +331,7 @@ def importar_horarios_excel_stream(
     file_bytes: bytes,
     periodo_academico_id: int,
     carrera_id_default: int | None = None,
+    limpiar_anteriores: bool = True,
 ) -> Generator[str, None, None]:
     """
     Procesa el archivo Excel de horarios fila por fila emitiendo NDJSON en streaming.
@@ -378,6 +431,7 @@ def importar_horarios_excel_stream(
     actualizados = 0
     omitidos = 0
     errores: list[str] = []
+    carreras_limpiadas: set[int] = set()
 
     def get_val(row: tuple, key: str) -> Any:
         idx = col_map.get(key)
@@ -430,6 +484,22 @@ def importar_horarios_excel_stream(
                 raise ValueError(f"Carrera '{raw_carrera}' no identificada.")
             carrera_id = int(carrera_info["id"])
             modalidad_id = int(carrera_info["modalidad_academica_id"] or 1)
+
+            # Si está activado limpiar_anteriores, borrar horarios anteriores de esta carrera en este período (una sola vez por carrera)
+            if limpiar_anteriores and carrera_id not in carreras_limpiadas:
+                db.execute(
+                    text("""
+                        DELETE FROM sgetecba.horario_clases
+                        WHERE oferta_asignatura_id IN (
+                            SELECT id FROM sgetecba.ofertas_asignaturas
+                            WHERE periodo_academico_id = :pid
+                              AND carrera_id = :cid
+                        )
+                    """),
+                    {"pid": periodo_academico_id, "cid": carrera_id},
+                )
+                db.commit()
+                carreras_limpiadas.add(carrera_id)
 
             # 3. Resolver Turno, Grupo, Nivel
             turno_id = map_turnos.get(_norm(raw_turno)) or 1

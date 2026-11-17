@@ -59,6 +59,7 @@ def exportar_horarios_excel(
 async def importar_horarios_progreso(
     periodo_academico_id: int = Query(..., description="ID del período académico"),
     carrera_id: Optional[int] = Query(None),
+    limpiar_anteriores: bool = Query(True, description="Borrar horarios anteriores de las carreras a importar"),
     file: UploadFile = File(...),
     current_user=Depends(get_current_user),
 ) -> StreamingResponse:
@@ -82,6 +83,7 @@ async def importar_horarios_progreso(
                 file_bytes=contenido,
                 periodo_academico_id=periodo_academico_id,
                 carrera_id_default=carrera_id,
+                limpiar_anteriores=limpiar_anteriores,
             ):
                 yield linea
         except Exception as exc:
