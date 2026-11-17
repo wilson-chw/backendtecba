@@ -46,6 +46,35 @@ class PeriodoActualInfo(BaseModel):
     fecha_fin: str | None = None
 
 
+class EvolucionPeriodoItem(BaseModel):
+    periodo_id: int
+    codigo: str
+    nombre: str
+    total_matriculas: int = 0
+    total_estudiantes: int = 0
+
+
+class ModalidadDistribucionItem(BaseModel):
+    modalidad: str
+    total_estudiantes: int = 0
+    total_matriculas: int = 0
+    porcentaje: float = 0.0
+
+
+class TopMateriaInscripcionItem(BaseModel):
+    asignatura_id: int
+    codigo: str
+    nombre: str
+    total_inscripciones: int = 0
+
+
+class EstudianteCarreraGraficaItem(BaseModel):
+    carrera_id: int
+    codigo: str
+    nombre: str
+    total_estudiantes: int = 0
+
+
 class DashboardResumen(BaseModel):
     total_estudiantes: int
     total_estudiantes_activos: int = 0
@@ -64,6 +93,11 @@ class DashboardResumen(BaseModel):
     estudiantes_por_carrera: list[DistributionItem]
     matriculaciones_por_carrera: list[CarreraMatriculaItem] = []
     asistencias_por_estado: list[DistributionItem]
+    evolucion_matriculas: list[EvolucionPeriodoItem] = []
+    matriculas_por_modalidad: list[ModalidadDistribucionItem] = []
+    top_materias_inscripciones: list[TopMateriaInscripcionItem] = []
+    estudiantes_por_carrera_grafica: list[EstudianteCarreraGraficaItem] = []
+    tendencias: dict[str, float] = {}
 
 
 class DashboardDocenteResumen(BaseModel):
