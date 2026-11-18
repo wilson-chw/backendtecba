@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -6,14 +6,22 @@ from app.core.database import get_db
 from app.core.deps import get_current_user, require_roles
 from app.core.roles import DOCENTE_ONLY_ROLES
 from pydantic import BaseModel
+from app.services.planilla_pdf import generar_planilla_asistencia_oferta
 
-from app.schemas.docente import AsignaturaDocente, HorarioOfertaCreate, HorarioOfertaOut, OfertaDisponible
+from app.schemas.docente import (
+    AsignaturaDocente,
+    DetalleOfertaDocente,
+    HorarioOfertaCreate,
+    HorarioOfertaOut,
+    OfertaDisponible,
+)
 from app.schemas.estudiantes import EstudianteRead
 from app.services.docente_service import (
     asignarse_a_oferta,
     crear_horario_y_sesiones,
     divorciarse_de_oferta,
     eliminar_horario_docente,
+    get_estudiantes_de_oferta,
     get_horario_docente,
     get_mis_asignaturas,
     get_ofertas_disponibles,
@@ -41,6 +49,41 @@ def mis_asignaturas(
         return get_mis_asignaturas(db, usuario_id=current_user["user_id"])
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/asignaturas/{oferta_id}/estudiantes", response_model=DetalleOfertaDocente)
+def estudiantes_de_oferta(
+    oferta_id: int,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*DOCENTE_ONLY_ROLES)),
+) -> DetalleOfertaDocente:
+    try:
+        return get_estudiantes_de_oferta(db, usuario_id=current_user["user_id"], oferta_id=oferta_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/asignaturas/{oferta_id}/planilla-pdf")
+def descargar_planilla_asistencia_oferta(
+    oferta_id: int,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*DOCENTE_ONLY_ROLES)),
+):
+    try:
+        pdf_bytes = generar_planilla_asistencia_oferta(db, oferta_id=oferta_id)
+        if not pdf_bytes:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No se encontró la oferta especificada.")
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"inline; filename=planilla_asistencia_oferta_{oferta_id}.pdf"
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
 
 @router.get("/mis-estudiantes", response_model=list[EstudianteRead])

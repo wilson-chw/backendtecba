@@ -5,9 +5,12 @@ from sqlalchemy.orm import Session
 
 from app.schemas.docente import (
     AsignaturaDocente,
+    DetalleOfertaDocente,
+    EstudianteOfertaDocente,
     HorarioClaseOut,
     HorarioOfertaCreate,
     HorarioOfertaOut,
+    HorarioSimple,
     OfertaDisponible,
     SesionOut,
 )
@@ -43,12 +46,28 @@ def get_mis_asignaturas(db: Session, usuario_id: int) -> list[AsignaturaDocente]
             ad.id                   AS asignacion_id,
             oa.id                   AS oferta_id,
             a.id                    AS asignatura_id,
+            a.codigo                AS asignatura_codigo,
             a.nombre                AS asignatura_nombre,
+            c.id                    AS carrera_id,
+            c.codigo                AS carrera_codigo,
             COALESCE(c.nombre, 'Curso libre') AS carrera_nombre,
+            f.nombre                AS facultad_nombre,
             pa.nombre               AS periodo_nombre,
             pa.fecha_inicio         AS fecha_inicio,
             pa.fecha_fin            AS fecha_fin,
-            t.nombre                AS turno_nombre
+            na.id                   AS nivel_academico_id,
+            na.nombre               AS nivel_nombre,
+            t.id                    AS turno_id,
+            t.nombre                AS turno_nombre,
+            g.id                    AS grupo_id,
+            g.nombre                AS grupo_nombre,
+            (
+                SELECT COUNT(DISTINCT i.estudiante_id)
+                FROM sgetecba.inscripciones i
+                WHERE i.oferta_asignatura_id = oa.id
+                  AND i.eliminado_en IS NULL
+                  AND i.activo = true
+            ) AS total_estudiantes
         FROM sgetecba.asignaciones_docente ad
         JOIN sgetecba.ofertas_asignaturas oa ON oa.id = ad.oferta_asignatura_id
             AND oa.eliminado_en IS NULL
@@ -56,28 +75,194 @@ def get_mis_asignaturas(db: Session, usuario_id: int) -> list[AsignaturaDocente]
             AND a.eliminado_en IS NULL
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
             AND c.eliminado_en IS NULL
+        LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
         LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
             AND pa.eliminado_en IS NULL
+        LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
         LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
         WHERE ad.docente_id = :docente_id
           AND ad.activo = true
           AND ad.eliminado_en IS NULL
-    """), {"docente_id": docente_id}).all()
+        ORDER BY c.nombre, na.id, a.nombre
+    """), {"docente_id": docente_id}).mappings().all()
+
+    oferta_ids = [r["oferta_id"] for r in rows]
+    horarios_por_oferta: dict[int, list[HorarioSimple]] = {}
+    if oferta_ids:
+        h_rows = db.execute(text("""
+            SELECT id, oferta_asignatura_id, dia_semana, hora_inicio, hora_fin
+            FROM sgetecba.horario_clases
+            WHERE oferta_asignatura_id = ANY(:oids)
+              AND eliminado_en IS NULL
+              AND activo = true
+            ORDER BY dia_semana, hora_inicio
+        """), {"oids": oferta_ids}).mappings().all()
+        for hr in h_rows:
+            horarios_por_oferta.setdefault(hr["oferta_asignatura_id"], []).append(
+                HorarioSimple(
+                    id=hr["id"],
+                    dia_semana=hr["dia_semana"],
+                    hora_inicio=hr["hora_inicio"],
+                    hora_fin=hr["hora_fin"],
+                    aula=None,
+                )
+            )
 
     return [
         AsignaturaDocente(
-            asignacion_id=r.asignacion_id,
-            oferta_id=r.oferta_id,
-            asignatura_id=r.asignatura_id,
-            asignatura_nombre=r.asignatura_nombre,
-            carrera_nombre=r.carrera_nombre,
-            periodo_nombre=r.periodo_nombre or "",
-            fecha_inicio=r.fecha_inicio,
-            fecha_fin=r.fecha_fin,
-            turno_nombre=r.turno_nombre,
+            asignacion_id=r["asignacion_id"],
+            oferta_id=r["oferta_id"],
+            asignatura_id=r["asignatura_id"],
+            asignatura_codigo=r.get("asignatura_codigo"),
+            asignatura_nombre=r["asignatura_nombre"],
+            carrera_id=r.get("carrera_id"),
+            carrera_codigo=r.get("carrera_codigo"),
+            carrera_nombre=r["carrera_nombre"],
+            facultad_nombre=r.get("facultad_nombre"),
+            periodo_nombre=r["periodo_nombre"] or "",
+            fecha_inicio=r.get("fecha_inicio"),
+            fecha_fin=r.get("fecha_fin"),
+            nivel_academico_id=r.get("nivel_academico_id"),
+            nivel_nombre=r.get("nivel_nombre"),
+            turno_id=r.get("turno_id"),
+            turno_nombre=r.get("turno_nombre"),
+            grupo_id=r.get("grupo_id"),
+            grupo_nombre=r.get("grupo_nombre"),
+            aula=None,
+            total_estudiantes=r["total_estudiantes"] or 0,
+            horarios=horarios_por_oferta.get(r["oferta_id"], []),
         )
         for r in rows
     ]
+
+
+def get_estudiantes_de_oferta(db: Session, usuario_id: int, oferta_id: int) -> DetalleOfertaDocente:
+    docente_id = _get_docente_id(db, usuario_id)
+
+    # Validar que esta oferta esté asignada a este docente
+    asignacion = db.execute(text("""
+        SELECT ad.id
+        FROM sgetecba.asignaciones_docente ad
+        WHERE ad.docente_id = :docente_id
+          AND ad.oferta_asignatura_id = :oferta_id
+          AND ad.activo = true
+          AND ad.eliminado_en IS NULL
+        LIMIT 1
+    """), {"docente_id": docente_id, "oferta_id": oferta_id}).first()
+
+    if not asignacion:
+        raise ValueError("No tienes asignada esta asignatura o la oferta no existe.")
+
+    # Datos de la oferta
+    oferta_row = db.execute(text("""
+        SELECT
+            oa.id                   AS oferta_id,
+            a.id                    AS asignatura_id,
+            a.codigo                AS asignatura_codigo,
+            a.nombre                AS asignatura_nombre,
+            c.id                    AS carrera_id,
+            c.codigo                AS carrera_codigo,
+            COALESCE(c.nombre, 'Curso libre') AS carrera_nombre,
+            f.nombre                AS facultad_nombre,
+            pa.nombre               AS periodo_nombre,
+            na.nombre               AS nivel_nombre,
+            t.nombre                AS turno_nombre,
+            g.nombre                AS grupo_nombre
+        FROM sgetecba.ofertas_asignaturas oa
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
+        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+        LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+        WHERE oa.id = :oferta_id
+    """), {"oferta_id": oferta_id}).mappings().first()
+
+    if not oferta_row:
+        raise ValueError("La oferta especificada no existe.")
+
+    # Horarios de la oferta
+    h_rows = db.execute(text("""
+        SELECT id, dia_semana, hora_inicio, hora_fin
+        FROM sgetecba.horario_clases
+        WHERE oferta_asignatura_id = :oid
+          AND eliminado_en IS NULL
+          AND activo = true
+        ORDER BY dia_semana, hora_inicio
+    """), {"oid": oferta_id}).mappings().all()
+    horarios = [
+        HorarioSimple(
+            id=hr["id"],
+            dia_semana=hr["dia_semana"],
+            hora_inicio=hr["hora_inicio"],
+            hora_fin=hr["hora_fin"],
+            aula=None,
+        )
+        for hr in h_rows
+    ]
+
+    # Estudiantes inscritos
+    est_rows = db.execute(text("""
+        SELECT
+            e.id                                    AS estudiante_id,
+            e.cedula_identidad,
+            e.codigo_estudiante,
+            COALESCE(e.nombre_completo, CONCAT(e.nombres, ' ', e.apellido_paterno, ' ', COALESCE(e.apellido_materno, ''))) AS nombre_completo,
+            e.nombres,
+            e.apellido_paterno,
+            e.apellido_materno,
+            e.correo,
+            e.phone                                 AS telefono,
+            ee.nombre                               AS estado_estudiante,
+            ei.nombre                               AS estado_inscripcion,
+            TO_CHAR(i.creado_en, 'YYYY-MM-DD')      AS fecha_inscripcion
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.estudiantes e ON e.id = i.estudiante_id AND e.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
+        WHERE i.oferta_asignatura_id = :oferta_id
+          AND i.eliminado_en IS NULL
+          AND i.activo = true
+        ORDER BY nombre_completo ASC
+    """), {"oferta_id": oferta_id}).mappings().all()
+
+    estudiantes = [
+        EstudianteOfertaDocente(
+            estudiante_id=r["estudiante_id"],
+            cedula_identidad=r.get("cedula_identidad"),
+            codigo_estudiante=r.get("codigo_estudiante"),
+            nombre_completo=r["nombre_completo"],
+            nombres=r.get("nombres"),
+            apellido_paterno=r.get("apellido_paterno"),
+            apellido_materno=r.get("apellido_materno"),
+            correo=r.get("correo"),
+            telefono=r.get("telefono"),
+            estado_estudiante=r.get("estado_estudiante"),
+            estado_inscripcion=r.get("estado_inscripcion"),
+            fecha_inscripcion=r.get("fecha_inscripcion"),
+        )
+        for r in est_rows
+    ]
+
+    return DetalleOfertaDocente(
+        oferta_id=oferta_id,
+        asignatura_id=oferta_row["asignatura_id"],
+        asignatura_codigo=oferta_row.get("asignatura_codigo"),
+        asignatura_nombre=oferta_row["asignatura_nombre"],
+        carrera_id=oferta_row.get("carrera_id"),
+        carrera_codigo=oferta_row.get("carrera_codigo"),
+        carrera_nombre=oferta_row["carrera_nombre"],
+        facultad_nombre=oferta_row.get("facultad_nombre"),
+        periodo_nombre=oferta_row.get("periodo_nombre"),
+        nivel_nombre=oferta_row.get("nivel_nombre"),
+        turno_nombre=oferta_row.get("turno_nombre"),
+        grupo_nombre=oferta_row.get("grupo_nombre"),
+        horarios=horarios,
+        total_estudiantes=len(estudiantes),
+        estudiantes=estudiantes,
+    )
 
 
 def _obtener_o_crear_clase_planificada(

@@ -4,16 +4,75 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
+class HorarioSimple(BaseModel):
+    id: int
+    dia_semana: int
+    hora_inicio: time
+    hora_fin: time
+    aula: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class AsignaturaDocente(BaseModel):
     asignacion_id: int
     oferta_id: int
     asignatura_id: int
+    asignatura_codigo: Optional[str] = None
     asignatura_nombre: str
+    carrera_id: Optional[int] = None
+    carrera_codigo: Optional[str] = None
     carrera_nombre: str
+    facultad_nombre: Optional[str] = None
     periodo_nombre: str
     fecha_inicio: Optional[date] = None
     fecha_fin: Optional[date] = None
+    nivel_academico_id: Optional[int] = None
+    nivel_nombre: Optional[str] = None
+    turno_id: Optional[int] = None
     turno_nombre: Optional[str] = None
+    grupo_id: Optional[int] = None
+    grupo_nombre: Optional[str] = None
+    aula: Optional[str] = None
+    total_estudiantes: int = 0
+    horarios: list[HorarioSimple] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class EstudianteOfertaDocente(BaseModel):
+    estudiante_id: int
+    cedula_identidad: Optional[str] = None
+    codigo_estudiante: Optional[str] = None
+    nombre_completo: str
+    nombres: Optional[str] = None
+    apellido_paterno: Optional[str] = None
+    apellido_materno: Optional[str] = None
+    correo: Optional[str] = None
+    telefono: Optional[str] = None
+    estado_estudiante: Optional[str] = None
+    estado_inscripcion: Optional[str] = None
+    fecha_inscripcion: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DetalleOfertaDocente(BaseModel):
+    oferta_id: int
+    asignatura_id: int
+    asignatura_codigo: Optional[str] = None
+    asignatura_nombre: str
+    carrera_id: Optional[int] = None
+    carrera_codigo: Optional[str] = None
+    carrera_nombre: str
+    facultad_nombre: Optional[str] = None
+    periodo_nombre: Optional[str] = None
+    nivel_nombre: Optional[str] = None
+    turno_nombre: Optional[str] = None
+    grupo_nombre: Optional[str] = None
+    horarios: list[HorarioSimple] = []
+    total_estudiantes: int = 0
+    estudiantes: list[EstudianteOfertaDocente] = []
 
     model_config = ConfigDict(from_attributes=True)
 

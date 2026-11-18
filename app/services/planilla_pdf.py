@@ -3,7 +3,7 @@ from datetime import date
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy import text
@@ -137,3 +137,150 @@ def generar_planilla_sesion(db: Session, sesion_id: int) -> bytes:
     doc.build(elementos)
     buffer.seek(0)
     return buffer.read()
+
+
+def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
+    oferta = db.execute(text("""
+        SELECT
+            oa.id,
+            a.codigo        AS asignatura_codigo,
+            a.nombre        AS asignatura_nombre,
+            c.nombre        AS carrera_nombre,
+            f.nombre        AS facultad_nombre,
+            pa.nombre       AS periodo_nombre,
+            na.nombre       AS nivel_nombre,
+            t.nombre        AS turno_nombre,
+            g.nombre        AS grupo_nombre,
+            CONCAT(d.nombres, ' ', d.apellidos) AS docente_nombre
+        FROM sgetecba.ofertas_asignaturas oa
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
+        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+        LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+        LEFT JOIN sgetecba.asignaciones_docente ad ON ad.oferta_asignatura_id = oa.id AND ad.activo = true AND ad.eliminado_en IS NULL
+        LEFT JOIN sgetecba.docentes d ON d.id = ad.docente_id
+        WHERE oa.id = :oid AND oa.eliminado_en IS NULL
+        LIMIT 1
+    """), {"oid": oferta_id}).mappings().first()
+
+    if not oferta:
+        return b""
+
+    # Horarios de la oferta
+    h_rows = db.execute(text("""
+        SELECT dia_semana, hora_inicio, hora_fin
+        FROM sgetecba.horario_clases
+        WHERE oferta_asignatura_id = :oid AND eliminado_en IS NULL AND activo = true
+        ORDER BY dia_semana, hora_inicio
+    """), {"oid": oferta_id}).mappings().all()
+
+    dias_map = {1: "Lun", 2: "Mar", 3: "Mié", 4: "Jue", 5: "Vie", 6: "Sáb", 7: "Dom"}
+    horarios_str = ", ".join(
+        f"{dias_map.get(hr['dia_semana'], '')} {str(hr['hora_inicio'])[:5]}-{str(hr['hora_fin'])[:5]}"
+        for hr in h_rows
+    ) if h_rows else "Sin horario configurado"
+
+    alumnos = db.execute(text("""
+        SELECT
+            ROW_NUMBER() OVER (ORDER BY e.nombre_completo ASC) AS nro,
+            COALESCE(e.codigo_estudiante, '') AS codigo,
+            COALESCE(e.nombre_completo, CONCAT(e.nombres, ' ', e.apellido_paterno)) AS nombre_completo,
+            COALESCE(e.cedula_identidad, '—') AS ci
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.estudiantes e ON e.id = i.estudiante_id AND e.eliminado_en IS NULL
+        WHERE i.oferta_asignatura_id = :oid
+          AND i.eliminado_en IS NULL
+          AND i.activo = true
+        ORDER BY e.nombre_completo ASC
+    """), {"oid": oferta_id}).all()
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        leftMargin=1.2 * cm,
+        rightMargin=1.2 * cm,
+        topMargin=1.2 * cm,
+        bottomMargin=1.2 * cm,
+    )
+    pw = landscape(A4)[0] - 2.4 * cm
+
+    elementos = []
+    elementos += encabezado_institucional(pw, "Nómina Oficial y Control de Asistencia")
+    elementos += caja_resumen([
+        ("Materia",   f"{oferta['asignatura_codigo'] or ''} - {oferta['asignatura_nombre']}"),
+        ("Carrera",   oferta["carrera_nombre"] or "—"),
+        ("Docente",   oferta["docente_nombre"] or "Por asignar"),
+        ("Semestre",  oferta["nivel_nombre"] or "—"),
+        ("Grupo",     oferta["grupo_nombre"] or "—"),
+        ("Turno",     oferta["turno_nombre"] or "—"),
+        ("Horario",   horarios_str),
+        ("Inscritos", f"{len(alumnos)} estudiantes"),
+    ], pw)
+
+    NUM_CASILLAS = 10
+    cabecera_fila1 = ["#", "Cédula", "Código", "Nombres y Apellidos"] + [f"Clase {i+1}" for i in range(NUM_CASILLAS)] + ["Obs / %"]
+    cabecera_fila2 = ["", "", "", "Fecha / Firma:"] + ["" for _ in range(NUM_CASILLAS)] + [""]
+
+    filas = [cabecera_fila1, cabecera_fila2]
+    for r in alumnos:
+        filas.append([str(r[0]), str(r[3]), str(r[1]), str(r[2])] + ["" for _ in range(NUM_CASILLAS)] + [""])
+
+    if not alumnos:
+        filas.append(["—", "—", "—", "No existen estudiantes matriculados en esta asignatura todavía."] + ["" for _ in range(NUM_CASILLAS)] + [""])
+
+    col_w = [0.8 * cm, 2.2 * cm, 2.2 * cm, 7.5 * cm] + [1.2 * cm for _ in range(NUM_CASILLAS)] + [2.0 * cm]
+
+    tabla = Table(filas, colWidths=col_w, repeatRows=2)
+    tabla.setStyle(TableStyle([
+        ("FONTNAME",       (0, 0), (-1, 1), "Helvetica-Bold"),
+        ("FONTSIZE",       (0, 0), (-1, -1), 7.5),
+        ("BACKGROUND",     (0, 0), (-1, 0), NARANJA),
+        ("TEXTCOLOR",      (0, 0), (-1, 0), colors.white),
+        ("BACKGROUND",     (0, 1), (-1, 1), colors.HexColor("#FFF0E8")),
+        ("TEXTCOLOR",      (0, 1), (-1, 1), colors.HexColor("#7C2D12")),
+        ("ALIGN",          (0, 0), (2, -1), "CENTER"),
+        ("ALIGN",          (4, 0), (-1, -1), "CENTER"),
+        ("VALIGN",         (0, 0), (-1, -1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0, 2), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+        ("GRID",           (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+        ("TOPPADDING",     (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING",  (0, 0), (-1, -1), 3),
+        ("MINROWHEIGHT",   (0, 2), (-1, -1), 0.65 * cm),
+    ]))
+    elementos.append(tabla)
+
+    elementos.append(Spacer(1, 0.6 * cm))
+    leyenda_firmas = Table([
+        [
+            Paragraph("<font size=7 color='#64748b'><b>Códigos de marcado:</b> [P] Presente &nbsp;|&nbsp; [F] Falta &nbsp;|&nbsp; [R] Retraso &nbsp;|&nbsp; [L] Licencia</font>", ParagraphStyle("leyenda", fontName="Helvetica", fontSize=7, textColor=colors.HexColor("#64748b"))),
+            "",
+            ""
+        ],
+        [Spacer(1, 0.4 * cm), "", ""],
+        [
+            "______________________________________",
+            "",
+            "______________________________________"
+        ],
+        [
+            f"Firma del Docente: {oferta['docente_nombre'] or ''}",
+            "",
+            "Sello / V°B° Dirección Académica TECBA"
+        ]
+    ], colWidths=[9 * cm, 8.7 * cm, 9 * cm])
+    leyenda_firmas.setStyle(TableStyle([
+        ("ALIGN", (0, 2), (-1, -1), "CENTER"),
+        ("FONTSIZE", (0, 2), (-1, -1), 7.5),
+        ("FONTNAME", (0, 3), (-1, 3), "Helvetica-Bold"),
+        ("TEXTCOLOR", (0, 3), (-1, 3), colors.HexColor("#334155")),
+    ]))
+    elementos.append(leyenda_firmas)
+
+    doc.build(elementos)
+    buffer.seek(0)
+    return buffer.read()
+
