@@ -48,6 +48,7 @@ from app.schemas.estudiantes import (
     EstudianteActivoUpdate,
     EstudianteCreate,
     EstudianteEstadoUpdate,
+    EstudiantesEstadoLoteIn,
     EstudianteRead,
     EstudianteReinscripcionMKT,
     EstudianteUpdate,
@@ -537,6 +538,69 @@ def eliminar_estudiante(
         related_modules=["dashboard", "matriculaciones"],
         allowed_role_codes=ACADEMIC_ROLE_CODES,
     )
+
+
+@router.patch("/cambiar-estado-lote")
+def cambiar_estado_estudiantes_lote(
+    data: EstudiantesEstadoLoteIn,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+):
+    estado_dest = db.execute(
+        text("SELECT id, nombre FROM sgetecba.estados_estudiante WHERE id = :id AND activo IS TRUE"),
+        {"id": data.estado_estudiante_id},
+    ).first()
+    if not estado_dest:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El estado destino no es válido.")
+
+    actualizados = 0
+    if data.estudiante_ids:
+        res = db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET estado_estudiante_id = :dest_id,
+                    actualizado_en = now()
+                WHERE id = ANY(:ids) AND eliminado_en IS NULL
+            """),
+            {"dest_id": data.estado_estudiante_id, "ids": data.estudiante_ids},
+        )
+        actualizados = res.rowcount or 0
+    elif data.estado_origen_id:
+        res = db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET estado_estudiante_id = :dest_id,
+                    actualizado_en = now()
+                WHERE estado_estudiante_id = :orig_id AND eliminado_en IS NULL
+            """),
+            {"dest_id": data.estado_estudiante_id, "orig_id": data.estado_origen_id},
+        )
+        actualizados = res.rowcount or 0
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Debes especificar una lista de estudiante_ids o un estado_origen_id.",
+        )
+
+    db.commit()
+
+    emit_entity_event(
+        entity="estudiante",
+        action="status_bulk_changed",
+        record_id=0,
+        user_id=current_user["user_id"],
+        module="estudiantes",
+        payload={"nuevo_estado_id": data.estado_estudiante_id, "total_actualizados": actualizados},
+        related_modules=["dashboard", "matriculaciones"],
+        allowed_role_codes=ACADEMIC_ROLE_CODES,
+    )
+
+    return {
+        "ok": True,
+        "total_actualizados": actualizados,
+        "nuevo_estado": estado_dest[1],
+        "mensaje": f"Se actualizaron {actualizados} estudiantes al estado '{estado_dest[1]}'.",
+    }
 
 
 @router.patch("/{estudiante_id}/estado", response_model=EstudianteRead)

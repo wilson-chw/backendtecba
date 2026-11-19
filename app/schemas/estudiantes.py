@@ -142,6 +142,12 @@ class EstudianteEstadoUpdate(BaseModel):
     estado_estudiante_id: int
 
 
+class EstudiantesEstadoLoteIn(BaseModel):
+    estudiante_ids: list[int] = []
+    estado_estudiante_id: int
+    estado_origen_id: int | None = None
+
+
 class EstudianteActivoUpdate(BaseModel):
     activo: bool
 

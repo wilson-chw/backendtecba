@@ -1,6 +1,7 @@
 from math import ceil
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN
+from app.realtime.service import emit_entity_event
 from app.schemas.common import (
     ModalidadAcademicaRead,
     PageMeta,
@@ -276,6 +278,157 @@ def establecer_periodo_actual(
         {"id": periodo_id},
     ).mappings().first()
     return PeriodoAcademicoRead.model_validate(dict(actualizado))
+
+
+class CerrarPeriodoIn(BaseModel):
+    desactivar_periodo: bool = True
+    reiniciar_estados: bool = True
+
+
+@router.get("/{periodo_id}/resumen-cierre")
+def obtener_resumen_cierre_periodo(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+):
+    """Retorna cuántos estudiantes activos e inscriptos están vinculados a este período."""
+    periodo = db.execute(
+        text("SELECT id, codigo, nombre, activo, actual FROM sgetecba.periodos_academicos WHERE id = :id AND eliminado_en IS NULL"),
+        {"id": periodo_id},
+    ).mappings().first()
+    if not periodo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Período no encontrado.")
+
+    filtro_estudiantes = """
+        SELECT DISTINCT estudiante_id FROM (
+            SELECT estudiante_id FROM sgetecba.matriculaciones WHERE periodo_academico_id = :id AND eliminado_en IS NULL
+            UNION
+            SELECT i.estudiante_id FROM sgetecba.inscripciones i
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+            WHERE oa.periodo_academico_id = :id AND i.eliminado_en IS NULL
+        ) t
+    """
+
+    id_inscripto = db.execute(
+        text("SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INSCRITO'")
+    ).scalar() or 12
+
+    total_inscriptos = db.execute(
+        text(f"""
+            SELECT count(*) FROM sgetecba.estudiantes
+            WHERE id IN ({filtro_estudiantes})
+              AND estado_estudiante_id = :inscripto_id
+              AND eliminado_en IS NULL
+        """),
+        {"id": periodo_id, "inscripto_id": id_inscripto},
+    ).scalar() or 0
+
+    total_otros_estados = db.execute(
+        text(f"""
+            SELECT count(*) FROM sgetecba.estudiantes
+            WHERE id IN ({filtro_estudiantes})
+              AND (estado_estudiante_id != :inscripto_id OR estado_estudiante_id IS NULL)
+              AND eliminado_en IS NULL
+        """),
+        {"id": periodo_id, "inscripto_id": id_inscripto},
+    ).scalar() or 0
+
+    return {
+        "periodo_id": periodo["id"],
+        "periodo_codigo": periodo["codigo"],
+        "periodo_nombre": periodo["nombre"],
+        "activo": periodo["activo"],
+        "actual": periodo["actual"],
+        "total_inscriptos": total_inscriptos,
+        "total_otros_estados": total_otros_estados,
+        "total_estudiantes": total_inscriptos + total_otros_estados,
+    }
+
+
+@router.post("/{periodo_id}/cerrar")
+def cerrar_periodo_academico(
+    periodo_id: int,
+    data: CerrarPeriodoIn = CerrarPeriodoIn(),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*_ROLES_PERIODO)),
+):
+    """Cierra el ciclo del período académico y pasa los estudiantes inscriptos a 'Pendiente de Matrícula'."""
+    periodo = db.execute(
+        text("SELECT id, codigo, nombre, activo, actual FROM sgetecba.periodos_academicos WHERE id = :id AND eliminado_en IS NULL"),
+        {"id": periodo_id},
+    ).mappings().first()
+    if not periodo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Período no encontrado.")
+
+    estudiantes_actualizados = 0
+
+    if data.reiniciar_estados:
+        id_inscripto = db.execute(
+            text("SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INSCRITO'")
+        ).scalar() or 12
+
+        id_pendiente = db.execute(
+            text("SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'PENDIENTE_MATRICULA'")
+        ).scalar() or 13
+
+        filtro_estudiantes = """
+            SELECT DISTINCT estudiante_id FROM (
+                SELECT estudiante_id FROM sgetecba.matriculaciones WHERE periodo_academico_id = :id AND eliminado_en IS NULL
+                UNION
+                SELECT i.estudiante_id FROM sgetecba.inscripciones i
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+                WHERE oa.periodo_academico_id = :id AND i.eliminado_en IS NULL
+            ) t
+        """
+
+        res_update = db.execute(
+            text(f"""
+                UPDATE sgetecba.estudiantes
+                SET estado_estudiante_id = :pendiente_id,
+                    actualizado_en = now()
+                WHERE id IN ({filtro_estudiantes})
+                  AND estado_estudiante_id = :inscripto_id
+                  AND eliminado_en IS NULL
+            """),
+            {
+                "id": periodo_id,
+                "inscripto_id": id_inscripto,
+                "pendiente_id": id_pendiente,
+            },
+        )
+        estudiantes_actualizados = res_update.rowcount or 0
+
+    if data.desactivar_periodo:
+        db.execute(
+            text("UPDATE sgetecba.periodos_academicos SET actual = FALSE, activo = FALSE, actualizado_en = now() WHERE id = :id"),
+            {"id": periodo_id},
+        )
+
+    db.commit()
+
+    emit_entity_event(
+        entity="periodo_academico",
+        action="closed",
+        record_id=periodo_id,
+        user_id=current_user["user_id"],
+        module="periodos",
+        payload={
+            "periodo_id": periodo_id,
+            "periodo_nombre": periodo["nombre"],
+            "desactivado": data.desactivar_periodo,
+            "estudiantes_actualizados": estudiantes_actualizados,
+        },
+        related_modules=["dashboard", "matriculaciones", "estudiantes"],
+        allowed_role_codes=list(_ROLES_LECTURA),
+    )
+
+    return {
+        "ok": True,
+        "periodo_id": periodo_id,
+        "periodo_nombre": periodo["nombre"],
+        "estudiantes_actualizados": estudiantes_actualizados,
+        "mensaje": f"Período '{periodo['nombre']}' finalizado con éxito. Se actualizaron {estudiantes_actualizados} estudiantes a 'Pendiente de Matrícula'.",
+    }
 
 
 def _limpiar_dependencias_periodo(db: Session, periodo_id: int) -> None:
