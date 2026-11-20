@@ -34,7 +34,7 @@ _SELECT_CARRERA = """
 @router.get("", response_model=PaginatedResponse[CarreraRead])
 def get_carreras(
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
+    page_size: int = Query(default=20, ge=1, le=500),
     facultad_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*_ROLES_CARRERA_READ)),

@@ -2714,30 +2714,53 @@ def descargar_plan_pago_pdf(
 def reporte_morosidad(
     carrera_id: Optional[int] = Query(default=None),
     turno_id: Optional[int] = Query(default=None),
+    grupo_id: Optional[int] = Query(default=None),
+    periodo_id: Optional[int] = Query(default=None),
+    modalidad: Optional[str] = Query(default=None, description="SEMESTRAL, ANUAL, MODULAR"),
     mes: Optional[int] = Query(default=None, ge=1, le=12),
     anio: Optional[int] = Query(default=None),
     nivel_atraso: Optional[str] = Query(default=None, description="LEVE (1), MEDIA (2), SEVERA (3+)"),
+    estado_pago: Optional[str] = Query(default=None, description="MOROSO, AL_DIA, PENDIENTE, TODOS"),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
-    """Reporte detallado de morosidad con filtros por carrera, turno, mes/año y nivel de atraso."""
+    """Reporte avanzado de morosidad/estado de pagos con filtros múltiples:
+    carrera, turno, grupo, período, modalidad, mes/año, nivel de atraso, estado de pago."""
+
+    # ── 1) Consulta base: todos los estudiantes inscriptos con plan de pago ──
     sql = """
         SELECT 
             e.id AS estudiante_id,
             e.nombre_completo,
             e.cedula_identidad,
+            COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
             COALESCE(e.apoderado_telefono, e.referencia_telefono, '—') AS telefono,
             c.id AS carrera_id,
             c.nombre AS carrera_nombre,
             t.id AS turno_id,
             t.nombre AS turno_nombre,
+            g.id AS grupo_id,
+            g.nombre AS grupo_nombre,
+            pa.id AS periodo_id,
+            pa.nombre AS periodo_nombre,
+            pa.codigo AS periodo_codigo,
+            ma.nombre AS modalidad_nombre,
             p.id AS plan_id,
             p.total_plan,
             p.total_pagado,
             p.saldo,
-            COUNT(i.id) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)) AS cuotas_vencidas,
+            p.estado AS estado_plan,
+            ee.nombre AS estado_estudiante,
+            COUNT(i.id) FILTER (
+                WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
+                  AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
+            ) AS cuotas_vencidas,
+            COUNT(i.id) AS total_items,
+            COUNT(i.id) FILTER (WHERE i.estado = 'PAGADO') AS items_pagados,
             COALESCE(SUM(i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0)) 
-                     FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)), 0) AS monto_mora,
+                     FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
+                       AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
+                     ), 0) AS monto_mora,
             json_agg(
                 json_build_object(
                     'item_id', i.id,
@@ -2745,51 +2768,102 @@ def reporte_morosidad(
                     'nro_cuota', i.nro_cuota,
                     'fecha_vencimiento', i.fecha_vencimiento,
                     'monto', i.monto,
+                    'monto_pagado', COALESCE(i.monto_pagado, 0),
+                    'monto_beca', COALESCE(i.monto_beca, 0),
                     'saldo_item', (i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0)),
                     'estado', i.estado
                 ) ORDER BY i.orden, i.id
-            ) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)) AS items_mora
+            ) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
+              AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
+            ) AS items_mora
         FROM sgetecba.planes_pago_estudiante p
         JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
-        LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
         LEFT JOIN sgetecba.matriculaciones m ON m.id = p.matriculacion_id
+        LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(p.carrera_id, m.carrera_id, e.carrera_id)
         LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = m.grupo_id
+        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = COALESCE(p.periodo_academico_id, m.periodo_academico_id)
+        LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = pa.modalidad_academica_id
         JOIN sgetecba.plan_pago_items i ON i.plan_id = p.id
         WHERE p.eliminado_en IS NULL AND e.eliminado_en IS NULL
     """
     params: dict[str, Any] = {}
 
     if carrera_id is not None:
-        sql += " AND p.carrera_id = :carrera_id"
+        sql += " AND COALESCE(p.carrera_id, m.carrera_id, e.carrera_id) = :carrera_id"
         params["carrera_id"] = int(carrera_id)
 
     if turno_id is not None:
         sql += " AND m.turno_id = :turno_id"
         params["turno_id"] = int(turno_id)
 
+    if grupo_id is not None:
+        sql += " AND m.grupo_id = :grupo_id"
+        params["grupo_id"] = int(grupo_id)
+
+    if periodo_id is not None:
+        sql += " AND COALESCE(p.periodo_academico_id, m.periodo_academico_id) = :periodo_id"
+        params["periodo_id"] = int(periodo_id)
+
+    if modalidad:
+        sql += " AND UPPER(COALESCE(ma.nombre, '')) LIKE :modalidad_pat"
+        params["modalidad_pat"] = f"%{modalidad.upper()}%"
+
     sql += """
-        GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.apoderado_telefono, e.referencia_telefono, c.id, c.nombre, t.id, t.nombre, p.id, p.total_plan, p.total_pagado, p.saldo
-        HAVING COUNT(i.id) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL') AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)) > 0
+        GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+                 e.apoderado_telefono, e.referencia_telefono,
+                 c.id, c.nombre, t.id, t.nombre, g.id, g.nombre,
+                 pa.id, pa.nombre, pa.codigo, ma.nombre,
+                 p.id, p.total_plan, p.total_pagado, p.saldo, p.estado,
+                 ee.nombre
     """
+
+    # Filtrar solo morosos si se solicita explícitamente
+    if estado_pago and estado_pago.upper() == "MOROSO":
+        sql += """
+            HAVING COUNT(i.id) FILTER (
+                WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
+                  AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
+            ) > 0
+        """
+    elif estado_pago and estado_pago.upper() == "AL_DIA":
+        sql += """
+            HAVING COUNT(i.id) FILTER (
+                WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
+                  AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
+            ) = 0
+        """
 
     rows = db.execute(text(sql), params).mappings().all()
 
     items = []
+    items_al_dia = []
     total_deuda_general = 0.0
+    total_plan_global = 0.0
+    total_pagado_global = 0.0
 
     for r in rows:
         vencidas = int(r["cuotas_vencidas"] or 0)
         monto_mora = float(r["monto_mora"] or 0)
         items_mora = r["items_mora"] or []
+        total_items = int(r["total_items"] or 0)
+        items_pagados_count = int(r["items_pagados"] or 0)
+
+        total_plan_val = float(r["total_plan"] or 0)
+        total_pagado_val = float(r["total_pagado"] or 0)
+        saldo_val = float(r["saldo"] or 0)
+
+        total_plan_global += total_plan_val
+        total_pagado_global += total_pagado_val
 
         # Filtro opcional por mes o año en las cuotas vencidas
-        if mes or anio:
+        if (mes or anio) and vencidas > 0:
             cumple_fecha = False
             for it in items_mora:
                 fv = it.get("fecha_vencimiento")
                 if fv:
                     try:
-                        # fv puede ser date o str YYYY-MM-DD
                         f_str = str(fv)
                         f_year = int(f_str[:4])
                         f_month = int(f_str[5:7])
@@ -2807,61 +2881,195 @@ def reporte_morosidad(
             if not cumple_fecha:
                 continue
 
-        # Nivel de atraso
-        if vencidas == 1:
+        # Clasificación del estado de pago
+        if vencidas == 0 and saldo_val <= 0:
+            estado_calc = "AL_DIA"
+            cat = "AL_DIA"
+            cat_label = "Al día (Concluido)"
+        elif vencidas == 0 and saldo_val > 0:
+            estado_calc = "PENDIENTE"
+            cat = "PENDIENTE"
+            cat_label = "Pendiente (sin mora)"
+        elif vencidas == 1:
+            estado_calc = "MOROSO"
             cat = "LEVE"
             cat_label = "1 Mes (Leve)"
         elif vencidas == 2:
+            estado_calc = "MOROSO"
             cat = "MEDIA"
             cat_label = "2 Meses (Media)"
         else:
+            estado_calc = "MOROSO"
             cat = "SEVERA"
             cat_label = "3+ Meses (Crítica)"
 
         if nivel_atraso and nivel_atraso.upper() != cat:
             continue
 
-        total_deuda_general += monto_mora
-        items.append({
+        # Filtro por estado_pago
+        if estado_pago:
+            ep = estado_pago.upper()
+            if ep == "MOROSO" and estado_calc != "MOROSO":
+                continue
+            elif ep == "AL_DIA" and estado_calc != "AL_DIA":
+                continue
+            elif ep == "PENDIENTE" and estado_calc != "PENDIENTE":
+                continue
+
+        if estado_calc == "MOROSO":
+            total_deuda_general += monto_mora
+
+        item_data = {
             "estudiante_id": r["estudiante_id"],
             "nombre_completo": r["nombre_completo"],
             "cedula_identidad": r["cedula_identidad"],
+            "codigo_estudiante": r["codigo_estudiante"],
             "telefono": r["telefono"],
             "carrera_id": r["carrera_id"],
             "carrera_nombre": r["carrera_nombre"] or "Sin carrera",
             "turno_id": r["turno_id"],
             "turno_nombre": r["turno_nombre"] or "Sin turno",
+            "grupo_id": r["grupo_id"],
+            "grupo_nombre": r["grupo_nombre"] or "Sin grupo",
+            "periodo_id": r["periodo_id"],
+            "periodo_nombre": r["periodo_nombre"] or "Sin período",
+            "periodo_codigo": r["periodo_codigo"] or "",
+            "modalidad_nombre": r["modalidad_nombre"] or "Sin modalidad",
             "plan_id": r["plan_id"],
-            "total_plan": float(r["total_plan"] or 0),
-            "total_pagado": float(r["total_pagado"] or 0),
-            "saldo_plan": float(r["saldo"] or 0),
+            "total_plan": total_plan_val,
+            "total_pagado": total_pagado_val,
+            "saldo_plan": saldo_val,
             "cuotas_vencidas": vencidas,
+            "total_items": total_items,
+            "items_pagados": items_pagados_count,
             "monto_mora": monto_mora,
             "nivel_atraso": cat,
             "nivel_atraso_label": cat_label,
-            "cuotas_detalle": items_mora,
-        })
+            "estado_pago": estado_calc,
+            "estado_estudiante": r["estado_estudiante"] or "—",
+            "cuotas_detalle": items_mora if vencidas > 0 else [],
+        }
 
-    # Resumen agrupado para indicadores
-    carreras_mora = {}
-    turnos_mora = {}
-    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0}
+        items.append(item_data)
+        if estado_calc == "AL_DIA":
+            items_al_dia.append(item_data)
+
+    # ── Resúmenes agrupados enriquecidos para análisis institucional ──
+    carreras_map: dict[str, dict] = {}
+    turnos_map: dict[str, dict] = {}
+    grupos_map: dict[str, dict] = {}
+    periodos_map: dict[str, dict] = {}
+    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0, "AL_DIA": 0, "PENDIENTE": 0}
 
     for it in items:
+        # Por Carrera
         car = it["carrera_nombre"]
-        carreras_mora[car] = carreras_mora.get(car, 0.0) + it["monto_mora"]
+        if car not in carreras_map:
+            carreras_map[car] = {
+                "carrera": car,
+                "carrera_id": it["carrera_id"],
+                "total_estudiantes": 0,
+                "morosos": 0,
+                "al_dia": 0,
+                "pendientes": 0,
+                "total_plan": 0.0,
+                "total_pagado": 0.0,
+                "monto_mora": 0.0,
+                "saldo": 0.0,
+            }
+        carreras_map[car]["total_estudiantes"] += 1
+        carreras_map[car]["total_plan"] += it["total_plan"]
+        carreras_map[car]["total_pagado"] += it["total_pagado"]
+        carreras_map[car]["saldo"] += it["saldo_plan"]
+        carreras_map[car]["monto_mora"] += it["monto_mora"]
+        if it["estado_pago"] == "MOROSO":
+            carreras_map[car]["morosos"] += 1
+        elif it["estado_pago"] == "AL_DIA":
+            carreras_map[car]["al_dia"] += 1
+        else:
+            carreras_map[car]["pendientes"] += 1
 
+        # Por Turno
         tur = it["turno_nombre"]
-        turnos_mora[tur] = turnos_mora.get(tur, 0.0) + it["monto_mora"]
+        if tur not in turnos_map:
+            turnos_map[tur] = {
+                "turno": tur,
+                "turno_id": it["turno_id"],
+                "total_estudiantes": 0,
+                "morosos": 0,
+                "al_dia": 0,
+                "monto_mora": 0.0,
+            }
+        turnos_map[tur]["total_estudiantes"] += 1
+        turnos_map[tur]["monto_mora"] += it["monto_mora"]
+        if it["estado_pago"] == "MOROSO":
+            turnos_map[tur]["morosos"] += 1
+        elif it["estado_pago"] == "AL_DIA":
+            turnos_map[tur]["al_dia"] += 1
+
+        # Por Grupo
+        grp = it["grupo_nombre"]
+        if grp not in grupos_map:
+            grupos_map[grp] = {
+                "grupo": grp,
+                "grupo_id": it["grupo_id"],
+                "total_estudiantes": 0,
+                "morosos": 0,
+                "monto_mora": 0.0,
+            }
+        grupos_map[grp]["total_estudiantes"] += 1
+        grupos_map[grp]["monto_mora"] += it["monto_mora"]
+        if it["estado_pago"] == "MOROSO":
+            grupos_map[grp]["morosos"] += 1
+
+        # Por Período Académico (Semestral vs Anual vs Modular)
+        per = it["periodo_nombre"]
+        if per not in periodos_map:
+            periodos_map[per] = {
+                "periodo_id": it["periodo_id"],
+                "periodo_nombre": per,
+                "periodo_codigo": it["periodo_codigo"],
+                "modalidad": it["modalidad_nombre"],
+                "total_estudiantes": 0,
+                "morosos": 0,
+                "al_dia": 0,
+                "pendientes": 0,
+                "total_plan": 0.0,
+                "total_pagado": 0.0,
+                "monto_mora": 0.0,
+                "saldo": 0.0,
+            }
+        periodos_map[per]["total_estudiantes"] += 1
+        periodos_map[per]["total_plan"] += it["total_plan"]
+        periodos_map[per]["total_pagado"] += it["total_pagado"]
+        periodos_map[per]["saldo"] += it["saldo_plan"]
+        periodos_map[per]["monto_mora"] += it["monto_mora"]
+        if it["estado_pago"] == "MOROSO":
+            periodos_map[per]["morosos"] += 1
+        elif it["estado_pago"] == "AL_DIA":
+            periodos_map[per]["al_dia"] += 1
+        else:
+            periodos_map[per]["pendientes"] += 1
 
         niveles_mora[it["nivel_atraso"]] = niveles_mora.get(it["nivel_atraso"], 0) + 1
 
+    morosos_count = niveles_mora["LEVE"] + niveles_mora["MEDIA"] + niveles_mora["SEVERA"]
+
     return {
-        "total_estudiantes_mora": len(items),
+        "total_estudiantes": len(items),
+        "total_estudiantes_mora": morosos_count,
+        "total_estudiantes_al_dia": niveles_mora["AL_DIA"],
+        "total_estudiantes_pendientes": niveles_mora["PENDIENTE"],
         "total_monto_mora": total_deuda_general,
+        "total_plan_global": total_plan_global,
+        "total_pagado_global": total_pagado_global,
+        "total_saldo_global": sum(it["saldo_plan"] for it in items),
+        "porcentaje_cobranza": round((total_pagado_global / total_plan_global * 100) if total_plan_global > 0 else 0, 1),
         "distribucion_niveles": niveles_mora,
-        "por_carrera": [{"carrera": k, "monto": v} for k, v in carreras_mora.items()],
-        "por_turno": [{"turno": k, "monto": v} for k, v in turnos_mora.items()],
+        "por_carrera": sorted(list(carreras_map.values()), key=lambda x: x["total_estudiantes"], reverse=True),
+        "por_turno": sorted(list(turnos_map.values()), key=lambda x: x["total_estudiantes"], reverse=True),
+        "por_grupo": sorted(list(grupos_map.values()), key=lambda x: x["total_estudiantes"], reverse=True),
+        "por_periodo": sorted(list(periodos_map.values()), key=lambda x: x["total_estudiantes"], reverse=True),
         "estudiantes": sorted(items, key=lambda x: x["monto_mora"], reverse=True),
     }
 
