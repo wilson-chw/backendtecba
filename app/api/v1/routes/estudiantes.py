@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal, get_db
-from app.core.deps import require_roles
+from app.core.deps import get_current_user, require_roles
 from app.core.roles import (
     ACADEMIC_READ_ROLES,
     ACADEMIC_WRITE_ROLES,
@@ -21,6 +21,7 @@ from app.core.roles import (
     ROLE_ADMIN_CAJERA,
     ROLE_DIRECCION,
     ROLE_MKT,
+    ROLE_ESTUDIANTE,
 )
 
 STUDENT_READ_ROLES = tuple(set(ACADEMIC_READ_ROLES + INSCRIPTION_ROLES))
@@ -450,6 +451,38 @@ def limpiar_datos_estudiantes(
             "becas": int(totales["becas"] or 0),
         },
     }
+
+
+@router.get("/mi-perfil", response_model=dict)
+def get_mi_perfil(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user.get("user_id")
+    sql = text("""
+        SELECT e.id, e.cedula_identidad, e.emision_ci, e.nombres, e.apellido_paterno, e.apellido_materno,
+               e.nombre_completo, e.correo_institucional, e.correo, e.codigo_estudiante, e.phone,
+               e.activo, e.turno_id, t.nombre AS turno_nombre,
+               m.id AS matricula_id, m.numero_matricula,
+               c.id AS carrera_id, c.nombre AS carrera_nombre,
+               p.id AS periodo_id, p.nombre AS periodo_nombre
+        FROM sgetecba.estudiantes e
+        LEFT JOIN sgetecba.turnos t ON t.id = e.turno_id
+        LEFT JOIN LATERAL (
+            SELECT m1.id, m1.numero_matricula, m1.carrera_id, m1.periodo_academico_id
+            FROM sgetecba.matriculaciones m1
+            WHERE m1.estudiante_id = e.id AND m1.activo = TRUE AND m1.eliminado_en IS NULL
+            ORDER BY m1.id DESC
+            LIMIT 1
+        ) m ON TRUE
+        LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(m.carrera_id, e.carrera_id)
+        LEFT JOIN sgetecba.periodos_academicos p ON p.id = m.periodo_academico_id
+        WHERE e.id = :estudiante_id
+    """)
+    row = db.execute(sql, {"estudiante_id": user_id}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Perfil de estudiante no encontrado.")
+    return dict(row)
 
 
 @router.get("/{estudiante_id}", response_model=EstudianteRead)

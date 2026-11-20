@@ -224,7 +224,66 @@ def authenticate_user(db: Session, username: str, password: str) -> TokenRespons
     row = db.execute(sql, {"username": username}).mappings().first()
 
     if not row:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
+        clean_user = username.strip()
+        est_sql = text("""
+            SELECT id, cedula_identidad, emision_ci, correo_institucional, correo,
+                   codigo_estudiante, nombre_completo, activo
+            FROM sgetecba.estudiantes
+            WHERE eliminado_en IS NULL
+              AND activo = TRUE
+              AND (
+                LOWER(TRIM(COALESCE(correo_institucional, ''))) = LOWER(:clean_user)
+                OR LOWER(TRIM(COALESCE(correo, ''))) = LOWER(:clean_user)
+                OR LOWER(TRIM(COALESCE(codigo_estudiante, ''))) = LOWER(:clean_user)
+                OR TRIM(COALESCE(cedula_identidad, '')) = :clean_user
+              )
+            LIMIT 1
+        """)
+        est_row = db.execute(est_sql, {"clean_user": clean_user}).mappings().first()
+        if not est_row:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
+
+        ci_str = str(est_row.get("cedula_identidad") or "").strip()
+        pwd_str = str(password or "").strip()
+        emision = str(est_row.get("emision_ci") or "").strip().upper()
+
+        is_valid_pwd = False
+        if ci_str and pwd_str:
+            if pwd_str == ci_str:
+                is_valid_pwd = True
+            elif emision and (
+                pwd_str.upper() == f"{ci_str}-{emision}"
+                or pwd_str.upper() == f"{ci_str} {emision}"
+                or pwd_str.upper() == f"{ci_str}{emision}"
+            ):
+                is_valid_pwd = True
+
+        if not is_valid_pwd:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
+
+        user_login = str(est_row.get("correo_institucional") or est_row.get("correo") or est_row.get("codigo_estudiante") or ci_str)
+        token = create_access_token(
+            subject=user_login,
+            extra_claims={
+                "user_id": est_row.get("id"),
+                "estudiante_id": est_row.get("id"),
+                "role": 8,
+                "role_code": "ESTUDIANTE",
+                "role_name": "Estudiante",
+            },
+        )
+        return TokenResponse(
+            access_token=token,
+            user=UserSummary(
+                id=est_row.get("id"),
+                usuario_login=user_login,
+                nombre_completo=str(est_row.get("nombre_completo") or user_login),
+                role_id=8,
+                rol_codigo="ESTUDIANTE",
+                rol_nombre="Estudiante",
+                permisos=[],
+            ),
+        )
 
     password_hash = row.get("auth_password_hash")
     if not verify_password(password, password_hash):
