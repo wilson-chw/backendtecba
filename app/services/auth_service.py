@@ -261,6 +261,23 @@ def authenticate_user(db: Session, username: str, password: str) -> TokenRespons
         if not is_valid_pwd:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
 
+        # Validar que el estudiante esté registrado, activo y matriculado
+        mat_sql = text("""
+            SELECT m.id, m.numero_matricula, m.periodo_academico_id, m.carrera_id
+            FROM sgetecba.matriculaciones m
+            WHERE m.estudiante_id = :estudiante_id
+              AND m.activo = TRUE
+              AND m.eliminado_en IS NULL
+            ORDER BY m.id DESC
+            LIMIT 1
+        """)
+        mat_row = db.execute(mat_sql, {"estudiante_id": est_row["id"]}).mappings().first()
+        if not mat_row:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Acceso restringido: Solo los estudiantes inscritos y matriculados pueden acceder al portal. Comuníquese con Secretaría o Admisiones.",
+            )
+
         user_login = str(est_row.get("correo_institucional") or est_row.get("correo") or est_row.get("codigo_estudiante") or ci_str)
         token = create_access_token(
             subject=user_login,
