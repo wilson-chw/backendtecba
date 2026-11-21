@@ -1,7 +1,8 @@
+from datetime import datetime
 from sqlalchemy import (
     BOOLEAN, DATE, SMALLINT, TIME, BigInteger, Integer,
     ForeignKey, SmallInteger, Text, UniqueConstraint,
-    DateTime,
+    DateTime, Numeric,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -624,3 +625,33 @@ class Calificacion(Base):
     fecha_registro: Mapped[str] = mapped_column(DATE, nullable=False)
     observacion: Mapped[str | None] = mapped_column(Text)
     activo: Mapped[bool] = mapped_column(BOOLEAN, nullable=False, default=True)
+
+
+class TurnoCaja(Base):
+    __tablename__ = "turnos_caja"
+    __table_args__ = {"schema": "sgetecba", "extend_existing": True}
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    usuario_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sgetecba.usuarios.id", ondelete="RESTRICT"), nullable=False
+    )
+    fecha_apertura: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
+    fecha_cierre: Mapped[datetime | None] = mapped_column(DateTime(timezone=False))
+    monto_inicial: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_efectivo_cobrado: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_qr_cobrado: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_transferencia_cobrado: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_otros_cobrado: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_recaudado: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_transacciones: Mapped[int] = mapped_column(nullable=False, default=0)
+    saldo_esperado_efectivo: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0.00)
+    total_efectivo_real: Mapped[float | None] = mapped_column(Numeric(12, 2))
+    diferencia_efectivo: Mapped[float | None] = mapped_column(Numeric(12, 2))
+    estado: Mapped[str] = mapped_column(Text, nullable=False, default="ABIERTO")
+    cerrado_por_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sgetecba.usuarios.id", ondelete="SET NULL")
+    )
+    observacion_apertura: Mapped[str | None] = mapped_column(Text)
+    observacion_cierre: Mapped[str | None] = mapped_column(Text)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
+    actualizado_en: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)

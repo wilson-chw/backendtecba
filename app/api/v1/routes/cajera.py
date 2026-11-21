@@ -11,6 +11,7 @@ from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
+from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
 
 router = APIRouter()
 
@@ -194,6 +195,26 @@ class AgregarCargoPlanPayload(BaseModel):
     cobrar_inmediato: bool = False
     monto_a_cobrar: Optional[float] = None
     metodo_pago: Optional[str] = "EFECTIVO"
+
+
+class AbrirTurnoCajaPayload(BaseModel):
+    monto_inicial: float = Field(default=0.0, ge=0)
+    observacion: Optional[str] = None
+
+
+class CerrarTurnoCajaPayload(BaseModel):
+    total_efectivo_real: float = Field(ge=0)
+    observacion_cierre: Optional[str] = None
+    turno_id: Optional[int] = None
+
+
+def _obtener_turno_caja_activo(db: Session, usuario_id: int) -> int | None:
+    """Retorna el ID del turno de caja actualmente ABIERTO para el usuario, o None si no hay turno abierto."""
+    row = db.execute(
+        text("SELECT id FROM sgetecba.turnos_caja WHERE usuario_id = :uid AND estado = 'ABIERTO' ORDER BY id DESC LIMIT 1"),
+        {"uid": usuario_id}
+    ).first()
+    return int(row[0]) if row else None
 
 
 @router.get("/dashboard")
@@ -716,15 +737,16 @@ def registrar_pago_estudiante(
 
     pago_id = db.execute(text("SELECT nextval('sgetecba.pagos_estudiante_id_seq')")).scalar_one()
     numero_recibo = f"REC-{date.today():%Y%m%d}-{pago_id:06d}"
+    turno_caja_id = _obtener_turno_caja_activo(db, current_user["user_id"])
 
     db.execute(
         text("""
             INSERT INTO sgetecba.pagos_estudiante
-                (id, estudiante_id, matriculacion_id, concepto, descripcion,
+                (id, estudiante_id, matriculacion_id, turno_caja_id, concepto, descripcion,
                  monto, metodo_pago, numero_recibo, fecha_pago, estado,
                  observacion, total_plan, registrado_por_id)
             VALUES
-                (:id, :estudiante_id, :matriculacion_id, :concepto, :descripcion,
+                (:id, :estudiante_id, :matriculacion_id, :turno_caja_id, :concepto, :descripcion,
                  :monto, :metodo_pago, :numero_recibo, :fecha_pago, 'REGISTRADO',
                  :observacion, :total_plan, :registrado_por_id)
         """),
@@ -732,6 +754,7 @@ def registrar_pago_estudiante(
             "id": pago_id,
             "estudiante_id": payload.estudiante_id,
             "matriculacion_id": payload.matriculacion_id,
+            "turno_caja_id": turno_caja_id,
             "concepto": concepto,
             "descripcion": payload.descripcion,
             "monto": payload.monto,
@@ -1586,6 +1609,7 @@ def pagar_items_plan(
 
     grupo = f"REC-{date.today():%Y%m%d}-{plan_id:06d}-{uuid.uuid4().hex[:4].upper()}"
     pagos = []
+    turno_caja_id = _obtener_turno_caja_activo(db, current_user["user_id"])
     for index, item in enumerate(items, start=1):
         restante = (
             float(item["monto"] or 0)
@@ -1605,11 +1629,11 @@ def pagar_items_plan(
         db.execute(
             text("""
                 INSERT INTO sgetecba.pagos_estudiante
-                    (id, estudiante_id, matriculacion_id, plan_item_id, grupo_comprobante,
+                    (id, estudiante_id, matriculacion_id, plan_item_id, turno_caja_id, grupo_comprobante,
                      concepto, descripcion, monto, metodo_pago, numero_recibo,
                      fecha_pago, estado, observacion, total_plan, registrado_por_id)
                 VALUES
-                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :grupo,
+                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :turno_caja_id, :grupo,
                      :concepto, :descripcion, :monto, :metodo, :numero,
                      :fecha, 'REGISTRADO', :observacion, :total_plan, :registrado_por)
             """),
@@ -1618,6 +1642,7 @@ def pagar_items_plan(
                 "estudiante_id": plan["estudiante_id"],
                 "matriculacion_id": plan["matriculacion_id"],
                 "plan_item_id": item["id"],
+                "turno_caja_id": turno_caja_id,
                 "grupo": grupo,
                 "concepto": item["tipo"],
                 "descripcion": item["descripcion"],
@@ -1857,6 +1882,7 @@ def agregar_cargo_a_plan(
 
     # Cobro inmediato opcional
     if payload.cobrar_inmediato and payload.monto_a_cobrar and payload.monto_a_cobrar > 0:
+        turno_caja_id = _obtener_turno_caja_activo(db, current_user["user_id"])
         monto_pagar = min(float(payload.monto_a_cobrar), monto_cargo)
         grupo = f"REC-{date.today():%Y%m%d}-{plan_id:06d}-{uuid.uuid4().hex[:4].upper()}"
         numero = f"{grupo}-1"
@@ -1865,11 +1891,11 @@ def agregar_cargo_a_plan(
         db.execute(
             text("""
                 INSERT INTO sgetecba.pagos_estudiante
-                    (id, estudiante_id, matriculacion_id, plan_item_id, grupo_comprobante,
+                    (id, estudiante_id, matriculacion_id, plan_item_id, turno_caja_id, grupo_comprobante,
                      concepto, descripcion, monto, metodo_pago, numero_recibo,
                      fecha_pago, estado, observacion, total_plan, registrado_por_id)
                 VALUES
-                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :grupo,
+                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :turno_caja_id, :grupo,
                      :concepto, :descripcion, :monto, :metodo, :numero,
                      :fecha, 'REGISTRADO', :observacion, :total_plan, :registrado_por)
             """),
@@ -1878,6 +1904,7 @@ def agregar_cargo_a_plan(
                 "estudiante_id": plan["estudiante_id"],
                 "matriculacion_id": plan["matriculacion_id"],
                 "plan_item_id": item_id,
+                "turno_caja_id": turno_caja_id,
                 "grupo": grupo,
                 "concepto": tipo,
                 "descripcion": descripcion,
@@ -3072,6 +3099,695 @@ def reporte_morosidad(
         "por_periodo": sorted(list(periodos_map.values()), key=lambda x: x["total_estudiantes"], reverse=True),
         "estudiantes": sorted(items, key=lambda x: x["monto_mora"], reverse=True),
     }
+
+
+# =====================================================================
+# APERTURA, CIERRE Y ARQUEO DE CAJA (TURNOS DE CAJA)
+# =====================================================================
+
+@router.get("/turnos/estado-actual")
+def estado_actual_turno(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Verifica si el usuario actual tiene un turno de caja ABIERTO y computa sus métricas en tiempo real."""
+    uid = current_user["user_id"]
+    turno = db.execute(
+        text("""
+            SELECT
+                t.id, t.usuario_id, t.fecha_apertura, t.fecha_cierre,
+                t.monto_inicial, t.total_efectivo_cobrado, t.total_qr_cobrado,
+                t.total_transferencia_cobrado, t.total_otros_cobrado,
+                t.total_recaudado, t.total_transacciones, t.saldo_esperado_efectivo,
+                t.total_efectivo_real, t.diferencia_efectivo, t.estado,
+                t.observacion_apertura, t.observacion_cierre,
+                u.nombre_completo AS cajero_nombre,
+                u.nombre_usuario AS cajero_usuario
+            FROM sgetecba.turnos_caja t
+            JOIN sgetecba.usuarios u ON u.id = t.usuario_id
+            WHERE t.usuario_id = :uid AND t.estado = 'ABIERTO'
+            ORDER BY t.id DESC
+            LIMIT 1
+        """),
+        {"uid": uid}
+    ).mappings().first()
+
+    if not turno:
+        return {"tiene_turno_abierto": False, "turno": None}
+
+    # Auto-asociar pagos huérfanos registrados por el cajero durante el turno abierto
+    db.execute(
+        text("""
+            UPDATE sgetecba.pagos_estudiante
+            SET turno_caja_id = :tid
+            WHERE turno_caja_id IS NULL
+              AND registrado_por_id = :uid
+              AND creado_en >= :fa
+        """),
+        {"tid": turno["id"], "uid": uid, "fa": turno["fecha_apertura"]}
+    )
+    db.commit()
+
+    # Métricas en vivo del turno
+    stats = db.execute(
+        text("""
+            SELECT
+                COUNT(DISTINCT COALESCE(grupo_comprobante, numero_recibo)) AS cantidad_transacciones,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('EFECTIVO', 'EFECTIVO_BS') THEN monto ELSE 0 END), 0) AS total_efectivo,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) = 'QR' THEN monto ELSE 0 END), 0) AS total_qr,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('TRANSFERENCIA', 'BANCO') THEN monto ELSE 0 END), 0) AS total_transferencia,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) NOT IN ('EFECTIVO', 'EFECTIVO_BS', 'QR', 'TRANSFERENCIA', 'BANCO') THEN monto ELSE 0 END), 0) AS total_otros,
+                COALESCE(SUM(monto), 0) AS total_recaudado
+            FROM sgetecba.pagos_estudiante
+            WHERE turno_caja_id = :tid AND estado = 'REGISTRADO'
+        """),
+        {"tid": turno["id"]}
+    ).mappings().first()
+
+    monto_inicial = float(turno["monto_inicial"] or 0)
+    total_efectivo = float(stats["total_efectivo"] or 0)
+    total_qr = float(stats["total_qr"] or 0)
+    total_transferencia = float(stats["total_transferencia"] or 0)
+    total_otros = float(stats["total_otros"] or 0)
+    total_recaudado = float(stats["total_recaudado"] or 0)
+    cantidad_tx = int(stats["cantidad_transacciones"] or 0)
+    saldo_esperado_efectivo = round(monto_inicial + total_efectivo, 2)
+
+    return {
+        "tiene_turno_abierto": True,
+        "turno": {
+            "id": turno["id"],
+            "usuario_id": turno["usuario_id"],
+            "cajero_nombre": turno["cajero_nombre"],
+            "cajero_usuario": turno["cajero_usuario"],
+            "fecha_apertura": turno["fecha_apertura"].isoformat() if turno["fecha_apertura"] else None,
+            "monto_inicial": monto_inicial,
+            "total_efectivo": total_efectivo,
+            "total_qr": total_qr,
+            "total_transferencia": total_transferencia,
+            "total_otros": total_otros,
+            "total_recaudado": total_recaudado,
+            "cantidad_transacciones": cantidad_tx,
+            "saldo_esperado_efectivo": saldo_esperado_efectivo,
+            "estado": turno["estado"],
+            "observacion_apertura": turno["observacion_apertura"],
+        }
+    }
+
+
+@router.post("/turnos/abrir")
+def abrir_turno_caja(
+    payload: AbrirTurnoCajaPayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Abre un nuevo turno de caja con saldo inicial para el cajero autenticado."""
+    uid = current_user["user_id"]
+    existente = db.execute(
+        text("SELECT id FROM sgetecba.turnos_caja WHERE usuario_id = :uid AND estado = 'ABIERTO' LIMIT 1"),
+        {"uid": uid}
+    ).first()
+    if existente:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Ya tienes un turno de caja abierto (N° #{existente[0]}). Debes cerrarlo antes de iniciar una nueva jornada."
+        )
+
+    res = db.execute(
+        text("""
+            INSERT INTO sgetecba.turnos_caja
+                (usuario_id, fecha, fecha_apertura, hora_apertura, monto_inicial, observacion_apertura, estado)
+            VALUES
+                (:uid, CURRENT_DATE, NOW(), NOW(), :monto, :obs, 'ABIERTO')
+            RETURNING id, usuario_id, fecha_apertura, monto_inicial, observacion_apertura, estado
+        """),
+        {
+            "uid": uid,
+            "monto": payload.monto_inicial or 0.0,
+            "obs": payload.observacion.strip() if payload.observacion else None
+        }
+    ).mappings().first()
+    db.commit()
+
+    return {
+        "ok": True,
+        "mensaje": f"Turno de caja N° #{res['id']} abierto correctamente.",
+        "turno": {
+            "id": res["id"],
+            "usuario_id": res["usuario_id"],
+            "fecha_apertura": res["fecha_apertura"].isoformat() if res["fecha_apertura"] else None,
+            "monto_inicial": float(res["monto_inicial"] or 0),
+            "observacion_apertura": res["observacion_apertura"],
+            "estado": res["estado"],
+        }
+    }
+
+
+@router.get("/turnos/resumen-actual")
+def resumen_actual_turno(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Obtiene el desglose detallado de cobros y recibos del turno abierto para la pantalla de arqueo."""
+    uid = current_user["user_id"]
+    turno = db.execute(
+        text("""
+            SELECT t.*, u.nombre_completo AS cajero_nombre, u.nombre_usuario AS cajero_usuario
+            FROM sgetecba.turnos_caja t
+            JOIN sgetecba.usuarios u ON u.id = t.usuario_id
+            WHERE t.usuario_id = :uid AND t.estado = 'ABIERTO'
+            ORDER BY t.id DESC LIMIT 1
+        """),
+        {"uid": uid}
+    ).mappings().first()
+
+    if not turno:
+        raise HTTPException(status_code=404, detail="No tienes ningún turno de caja abierto actualmente.")
+
+    tid = turno["id"]
+    # Auto-asociar pagos pendientes
+    db.execute(
+        text("""
+            UPDATE sgetecba.pagos_estudiante
+            SET turno_caja_id = :tid
+            WHERE turno_caja_id IS NULL
+              AND registrado_por_id = :uid
+              AND creado_en >= :fa
+        """),
+        {"tid": tid, "uid": uid, "fa": turno["fecha_apertura"]}
+    )
+    db.commit()
+
+    # Recibos/Comprobantes del turno
+    recibos = db.execute(
+        text("""
+            SELECT
+                p.id,
+                p.numero_recibo,
+                p.grupo_comprobante,
+                p.concepto,
+                p.descripcion,
+                p.monto,
+                p.metodo_pago,
+                p.fecha_pago,
+                p.creado_en,
+                e.id AS estudiante_id,
+                e.nombre_completo AS estudiante_nombre,
+                e.cedula_identidad AS estudiante_ci
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            WHERE p.turno_caja_id = :tid AND p.estado = 'REGISTRADO'
+            ORDER BY p.id DESC
+        """),
+        {"tid": tid}
+    ).mappings().all()
+
+    # Desglose por concepto
+    por_concepto_map = {}
+    for r in recibos:
+        c = r["concepto"] or "VARIOS"
+        por_concepto_map[c] = por_concepto_map.get(c, 0.0) + float(r["monto"] or 0)
+
+    # Totales por método
+    total_efectivo = sum(float(r["monto"] or 0) for r in recibos if str(r["metodo_pago"]).upper() in ("EFECTIVO", "EFECTIVO_BS"))
+    total_qr = sum(float(r["monto"] or 0) for r in recibos if str(r["metodo_pago"]).upper() == "QR")
+    total_transferencia = sum(float(r["monto"] or 0) for r in recibos if str(r["metodo_pago"]).upper() in ("TRANSFERENCIA", "BANCO"))
+    total_otros = sum(float(r["monto"] or 0) for r in recibos if str(r["metodo_pago"]).upper() not in ("EFECTIVO", "EFECTIVO_BS", "QR", "TRANSFERENCIA", "BANCO"))
+    total_recaudado = sum(float(r["monto"] or 0) for r in recibos)
+    monto_inicial = float(turno["monto_inicial"] or 0)
+    saldo_esperado_efectivo = round(monto_inicial + total_efectivo, 2)
+
+    return {
+        "turno_id": tid,
+        "usuario_id": turno["usuario_id"],
+        "cajero_nombre": turno["cajero_nombre"],
+        "cajero_usuario": turno["cajero_usuario"],
+        "fecha_apertura": turno["fecha_apertura"].isoformat() if turno["fecha_apertura"] else None,
+        "monto_inicial": monto_inicial,
+        "total_efectivo": total_efectivo,
+        "total_qr": total_qr,
+        "total_transferencia": total_transferencia,
+        "total_otros": total_otros,
+        "total_recaudado": total_recaudado,
+        "saldo_esperado_efectivo": saldo_esperado_efectivo,
+        "cantidad_transacciones": len(recibos),
+        "por_concepto": [{"concepto": k, "monto": round(v, 2)} for k, v in por_concepto_map.items()],
+        "recibos": [
+            {
+                "id": r["id"],
+                "numero_recibo": r["numero_recibo"],
+                "grupo_comprobante": r["grupo_comprobante"],
+                "concepto": r["concepto"],
+                "descripcion": r["descripcion"],
+                "monto": float(r["monto"] or 0),
+                "metodo_pago": r["metodo_pago"],
+                "fecha_pago": r["fecha_pago"].isoformat() if r["fecha_pago"] else None,
+                "hora": r["creado_en"].strftime("%H:%M:%S") if r["creado_en"] else None,
+                "estudiante_nombre": r["estudiante_nombre"],
+                "estudiante_ci": r["estudiante_ci"],
+            }
+            for r in recibos
+        ],
+    }
+
+
+@router.post("/turnos/cerrar")
+def cerrar_turno_caja(
+    payload: CerrarTurnoCajaPayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Cierra el turno de caja, concilia el efectivo físico contado con el esperado y emite el arqueo."""
+    uid = current_user["user_id"]
+
+    if payload.turno_id:
+        turno = db.execute(
+            text("SELECT * FROM sgetecba.turnos_caja WHERE id = :id"),
+            {"id": payload.turno_id}
+        ).mappings().first()
+        if not turno:
+            raise HTTPException(status_code=404, detail="Turno no encontrado.")
+        if turno["usuario_id"] != uid and current_user.get("rol") not in (ROLE_ADMIN, ROLE_ADMIN_CAJERA, "DIRECCION"):
+            raise HTTPException(status_code=403, detail="No tienes autorización para cerrar el turno de otro cajero.")
+    else:
+        turno = db.execute(
+            text("SELECT * FROM sgetecba.turnos_caja WHERE usuario_id = :uid AND estado = 'ABIERTO' ORDER BY id DESC LIMIT 1"),
+            {"uid": uid}
+        ).mappings().first()
+
+    if not turno:
+        raise HTTPException(status_code=404, detail="No se encontró ningún turno de caja abierto para cerrar.")
+    if turno["estado"] == "CERRADO":
+        raise HTTPException(status_code=400, detail="Este turno de caja ya se encuentra cerrado.")
+
+    tid = turno["id"]
+    cajero_id = turno["usuario_id"]
+
+    # Auto-asociar pagos pendientes
+    db.execute(
+        text("""
+            UPDATE sgetecba.pagos_estudiante
+            SET turno_caja_id = :tid
+            WHERE turno_caja_id IS NULL
+              AND registrado_por_id = :cid
+              AND creado_en >= :fa
+        """),
+        {"tid": tid, "cid": cajero_id, "fa": turno["fecha_apertura"]}
+    )
+
+    # Computar totales
+    stats = db.execute(
+        text("""
+            SELECT
+                COUNT(DISTINCT COALESCE(grupo_comprobante, numero_recibo)) AS cantidad_transacciones,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('EFECTIVO', 'EFECTIVO_BS') THEN monto ELSE 0 END), 0) AS total_efectivo,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) = 'QR' THEN monto ELSE 0 END), 0) AS total_qr,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('TRANSFERENCIA', 'BANCO') THEN monto ELSE 0 END), 0) AS total_transferencia,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) NOT IN ('EFECTIVO', 'EFECTIVO_BS', 'QR', 'TRANSFERENCIA', 'BANCO') THEN monto ELSE 0 END), 0) AS total_otros,
+                COALESCE(SUM(monto), 0) AS total_recaudado
+            FROM sgetecba.pagos_estudiante
+            WHERE turno_caja_id = :tid AND estado = 'REGISTRADO'
+        """),
+        {"tid": tid}
+    ).mappings().first()
+
+    monto_inicial = float(turno["monto_inicial"] or 0)
+    total_efectivo = float(stats["total_efectivo"] or 0)
+    total_qr = float(stats["total_qr"] or 0)
+    total_transferencia = float(stats["total_transferencia"] or 0)
+    total_otros = float(stats["total_otros"] or 0)
+    total_recaudado = float(stats["total_recaudado"] or 0)
+    total_tx = int(stats["cantidad_transacciones"] or 0)
+
+    saldo_esperado = round(monto_inicial + total_efectivo, 2)
+    efectivo_real = round(float(payload.total_efectivo_real), 2)
+    diferencia = round(efectivo_real - saldo_esperado, 2)
+
+    db.execute(
+        text("""
+            UPDATE sgetecba.turnos_caja
+            SET fecha_cierre = NOW(),
+                hora_cierre = NOW(),
+                total_efectivo_cobrado = :total_efectivo,
+                total_qr = :total_qr,
+                total_qr_cobrado = :total_qr,
+                total_transferencia = :total_transferencia,
+                total_transferencia_cobrado = :total_transferencia,
+                total_otros_cobrado = :total_otros,
+                total_recaudado = :total_recaudado,
+                total_transacciones = :total_tx,
+                cantidad_transacciones = :total_tx,
+                saldo_esperado_efectivo = :saldo_esperado,
+                total_efectivo_esperado = :saldo_esperado,
+                total_efectivo_real = :efectivo_real,
+                diferencia = :diferencia,
+                diferencia_efectivo = :diferencia,
+                estado = 'CERRADO',
+                cerrado_por_id = :cerrado_por_id,
+                observacion_cierre = :obs,
+                actualizado_en = NOW()
+            WHERE id = :tid
+        """),
+        {
+            "tid": tid,
+            "total_efectivo": total_efectivo,
+            "total_qr": total_qr,
+            "total_transferencia": total_transferencia,
+            "total_otros": total_otros,
+            "total_recaudado": total_recaudado,
+            "total_tx": total_tx,
+            "saldo_esperado": saldo_esperado,
+            "efectivo_real": efectivo_real,
+            "diferencia": diferencia,
+            "cerrado_por_id": uid,
+            "obs": payload.observacion_cierre.strip() if payload.observacion_cierre else None,
+        }
+    )
+    db.commit()
+
+    return {
+        "ok": True,
+        "mensaje": f"Turno N° #{tid} cerrado satisfactoriamente.",
+        "turno_id": tid,
+        "monto_inicial": monto_inicial,
+        "total_efectivo_cobrado": total_efectivo,
+        "saldo_esperado_efectivo": saldo_esperado,
+        "total_efectivo_real": efectivo_real,
+        "diferencia_efectivo": diferencia,
+        "cuadre": "CUADRADO" if diferencia == 0 else ("FALTANTE" if diferencia < 0 else "SOBRANTE"),
+        "total_qr_cobrado": total_qr,
+        "total_transferencia_cobrado": total_transferencia,
+        "total_recaudado": total_recaudado,
+        "total_transacciones": total_tx,
+    }
+
+
+@router.get("/turnos")
+def listar_turnos_caja(
+    fecha_inicio: Optional[date] = None,
+    fecha_fin: Optional[date] = None,
+    usuario_id: Optional[int] = None,
+    estado: Optional[str] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Listado histórico y de auditoría de turnos de caja con filtros y métricas globales."""
+    user_role = current_user.get("rol", "")
+    is_admin = user_role in (ROLE_ADMIN, ROLE_ADMIN_CAJERA, "DIRECCION")
+
+    clauses = ["1=1"]
+    params: dict = {"limit": page_size, "offset": (page - 1) * page_size}
+
+    if not is_admin:
+        clauses.append("t.usuario_id = :uid")
+        params["uid"] = current_user["user_id"]
+    elif usuario_id:
+        clauses.append("t.usuario_id = :filtro_uid")
+        params["filtro_uid"] = usuario_id
+
+    if fecha_inicio:
+        clauses.append("t.fecha_apertura::date >= :f_ini")
+        params["f_ini"] = fecha_inicio
+    if fecha_fin:
+        clauses.append("t.fecha_apertura::date <= :f_fin")
+        params["f_fin"] = fecha_fin
+    if estado:
+        clauses.append("t.estado = :estado")
+        params["estado"] = estado.upper().strip()
+
+    where_sql = " AND ".join(clauses)
+
+    total_count = db.execute(
+        text(f"SELECT COUNT(*) FROM sgetecba.turnos_caja t WHERE {where_sql}"),
+        params
+    ).scalar_one()
+
+    totales_globales = db.execute(
+        text(f"""
+            SELECT
+                COALESCE(SUM(t.total_recaudado), 0) AS suma_recaudado,
+                COALESCE(SUM(t.total_efectivo_cobrado), 0) AS suma_efectivo,
+                COALESCE(SUM(t.total_qr_cobrado), 0) AS suma_qr,
+                COALESCE(SUM(t.total_transferencia_cobrado), 0) AS suma_transferencia,
+                COALESCE(SUM(t.diferencia_efectivo), 0) AS suma_diferencias,
+                COUNT(*) FILTER (WHERE t.estado = 'ABIERTO') AS abiertos_count,
+                COUNT(*) FILTER (WHERE t.estado = 'CERRADO') AS cerrados_count
+            FROM sgetecba.turnos_caja t
+            WHERE {where_sql}
+        """),
+        params
+    ).mappings().first()
+
+    rows = db.execute(
+        text(f"""
+            SELECT
+                t.id,
+                t.usuario_id,
+                t.fecha_apertura,
+                t.fecha_cierre,
+                t.monto_inicial,
+                t.total_efectivo_cobrado,
+                t.total_qr_cobrado,
+                t.total_transferencia_cobrado,
+                t.total_otros_cobrado,
+                t.total_recaudado,
+                t.total_transacciones,
+                t.saldo_esperado_efectivo,
+                t.total_efectivo_real,
+                t.diferencia_efectivo,
+                t.estado,
+                t.cerrado_por_id,
+                t.observacion_apertura,
+                t.observacion_cierre,
+                u.nombre_completo AS cajero_nombre,
+                u.nombre_usuario AS cajero_usuario,
+                uc.nombre_completo AS cerrado_por_nombre
+            FROM sgetecba.turnos_caja t
+            JOIN sgetecba.usuarios u ON u.id = t.usuario_id
+            LEFT JOIN sgetecba.usuarios uc ON uc.id = t.cerrado_por_id
+            WHERE {where_sql}
+            ORDER BY t.fecha_apertura DESC, t.id DESC
+            LIMIT :limit OFFSET :offset
+        """),
+        params
+    ).mappings().all()
+
+    items = []
+    for r in rows:
+        items.append({
+            "id": r["id"],
+            "usuario_id": r["usuario_id"],
+            "cajero_nombre": r["cajero_nombre"],
+            "cajero_usuario": r["cajero_usuario"],
+            "fecha_apertura": r["fecha_apertura"].isoformat() if r["fecha_apertura"] else None,
+            "fecha_cierre": r["fecha_cierre"].isoformat() if r["fecha_cierre"] else None,
+            "monto_inicial": float(r["monto_inicial"] or 0),
+            "total_efectivo_cobrado": float(r["total_efectivo_cobrado"] or 0),
+            "total_qr_cobrado": float(r["total_qr_cobrado"] or 0),
+            "total_transferencia_cobrado": float(r["total_transferencia_cobrado"] or 0),
+            "total_otros_cobrado": float(r["total_otros_cobrado"] or 0),
+            "total_recaudado": float(r["total_recaudado"] or 0),
+            "total_transacciones": int(r["total_transacciones"] or 0),
+            "saldo_esperado_efectivo": float(r["saldo_esperado_efectivo"] or 0),
+            "total_efectivo_real": float(r["total_efectivo_real"]) if r["total_efectivo_real"] is not None else None,
+            "diferencia_efectivo": float(r["diferencia_efectivo"]) if r["diferencia_efectivo"] is not None else None,
+            "estado": r["estado"],
+            "cerrado_por_nombre": r["cerrado_por_nombre"],
+            "observacion_apertura": r["observacion_apertura"],
+            "observacion_cierre": r["observacion_cierre"],
+        })
+
+    return {
+        "items": items,
+        "total": total_count,
+        "page": page,
+        "page_size": page_size,
+        "totales": {
+            "suma_recaudado": float(totales_globales["suma_recaudado"] or 0),
+            "suma_efectivo": float(totales_globales["suma_efectivo"] or 0),
+            "suma_qr": float(totales_globales["suma_qr"] or 0),
+            "suma_transferencia": float(totales_globales["suma_transferencia"] or 0),
+            "suma_diferencias": float(totales_globales["suma_diferencias"] or 0),
+            "abiertos_count": int(totales_globales["abiertos_count"] or 0),
+            "cerrados_count": int(totales_globales["cerrados_count"] or 0),
+        }
+    }
+
+
+@router.get("/turnos/{turno_id}")
+def obtener_detalle_turno_caja(
+    turno_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Detalle completo de un turno de caja incluyendo recibos asociados."""
+    turno = db.execute(
+        text("""
+            SELECT
+                t.*,
+                u.nombre_completo AS cajero_nombre,
+                u.nombre_usuario AS cajero_usuario,
+                uc.nombre_completo AS cerrado_por_nombre
+            FROM sgetecba.turnos_caja t
+            JOIN sgetecba.usuarios u ON u.id = t.usuario_id
+            LEFT JOIN sgetecba.usuarios uc ON uc.id = t.cerrado_por_id
+            WHERE t.id = :id
+        """),
+        {"id": turno_id}
+    ).mappings().first()
+
+    if not turno:
+        raise HTTPException(status_code=404, detail="Turno no encontrado.")
+
+    recibos = db.execute(
+        text("""
+            SELECT
+                p.id,
+                p.numero_recibo,
+                p.grupo_comprobante,
+                p.concepto,
+                p.descripcion,
+                p.monto,
+                p.metodo_pago,
+                p.fecha_pago,
+                p.creado_en,
+                e.id AS estudiante_id,
+                e.nombre_completo AS estudiante_nombre,
+                e.cedula_identidad AS estudiante_ci
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            WHERE p.turno_caja_id = :tid AND p.estado = 'REGISTRADO'
+            ORDER BY p.id ASC
+        """),
+        {"tid": turno_id}
+    ).mappings().all()
+
+    return {
+        "id": turno["id"],
+        "usuario_id": turno["usuario_id"],
+        "cajero_nombre": turno["cajero_nombre"],
+        "cajero_usuario": turno["cajero_usuario"],
+        "fecha_apertura": turno["fecha_apertura"].isoformat() if turno["fecha_apertura"] else None,
+        "fecha_cierre": turno["fecha_cierre"].isoformat() if turno["fecha_cierre"] else None,
+        "monto_inicial": float(turno["monto_inicial"] or 0),
+        "total_efectivo_cobrado": float(turno["total_efectivo_cobrado"] or 0),
+        "total_qr_cobrado": float(turno["total_qr_cobrado"] or 0),
+        "total_transferencia_cobrado": float(turno["total_transferencia_cobrado"] or 0),
+        "total_otros_cobrado": float(turno["total_otros_cobrado"] or 0),
+        "total_recaudado": float(turno["total_recaudado"] or 0),
+        "total_transacciones": int(turno["total_transacciones"] or 0),
+        "saldo_esperado_efectivo": float(turno["saldo_esperado_efectivo"] or 0),
+        "total_efectivo_real": float(turno["total_efectivo_real"]) if turno["total_efectivo_real"] is not None else None,
+        "diferencia_efectivo": float(turno["diferencia_efectivo"]) if turno["diferencia_efectivo"] is not None else None,
+        "estado": turno["estado"],
+        "cerrado_por_nombre": turno["cerrado_por_nombre"],
+        "observacion_apertura": turno["observacion_apertura"],
+        "observacion_cierre": turno["observacion_cierre"],
+        "recibos": [
+            {
+                "id": r["id"],
+                "numero_recibo": r["numero_recibo"],
+                "grupo_comprobante": r["grupo_comprobante"],
+                "concepto": r["concepto"],
+                "descripcion": r["descripcion"],
+                "monto": float(r["monto"] or 0),
+                "metodo_pago": r["metodo_pago"],
+                "fecha_pago": r["fecha_pago"].isoformat() if r["fecha_pago"] else None,
+                "hora": r["creado_en"].strftime("%H:%M:%S") if r["creado_en"] else None,
+                "estudiante_nombre": r["estudiante_nombre"],
+                "estudiante_ci": r["estudiante_ci"],
+            }
+            for r in recibos
+        ]
+    }
+
+
+@router.get("/turnos/{turno_id}/acta-pdf")
+def descargar_acta_arqueo_pdf(
+    turno_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    """Genera y descarga el PDF oficial de Acta de Cierre y Arqueo de Caja."""
+    turno = db.execute(
+        text("""
+            SELECT
+                t.*,
+                u.nombre_completo AS cajero_nombre,
+                u.nombre_usuario AS cajero_usuario,
+                uc.nombre_completo AS cerrado_por_nombre
+            FROM sgetecba.turnos_caja t
+            JOIN sgetecba.usuarios u ON u.id = t.usuario_id
+            LEFT JOIN sgetecba.usuarios uc ON uc.id = t.cerrado_por_id
+            WHERE t.id = :id
+        """),
+        {"id": turno_id}
+    ).mappings().first()
+
+    if not turno:
+        raise HTTPException(status_code=404, detail="Turno no encontrado.")
+
+    recibos = db.execute(
+        text("""
+            SELECT
+                p.numero_recibo,
+                p.concepto,
+                p.monto,
+                p.metodo_pago,
+                p.creado_en,
+                e.nombre_completo AS estudiante_nombre
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            WHERE p.turno_caja_id = :tid AND p.estado = 'REGISTRADO'
+            ORDER BY p.id ASC
+        """),
+        {"tid": turno_id}
+    ).mappings().all()
+
+    datos = {
+        "id": turno["id"],
+        "cajero_nombre": turno["cajero_nombre"],
+        "fecha": turno["fecha_apertura"].strftime("%d/%m/%Y") if turno["fecha_apertura"] else "—",
+        "hora_apertura": turno["fecha_apertura"].strftime("%H:%M:%S") if turno["fecha_apertura"] else "—",
+        "hora_cierre": turno["fecha_cierre"].strftime("%H:%M:%S") if turno["fecha_cierre"] else "En curso",
+        "estado": turno["estado"],
+        "cerrado_por_nombre": turno["cerrado_por_nombre"] or turno["cajero_nombre"],
+        "monto_inicial": float(turno["monto_inicial"] or 0),
+        "total_efectivo": float(turno["total_efectivo_cobrado"] or 0),
+        "total_efectivo_esperado": float(turno["saldo_esperado_efectivo"] or 0),
+        "total_efectivo_real": float(turno["total_efectivo_real"] or 0) if turno["total_efectivo_real"] is not None else float(turno["saldo_esperado_efectivo"] or 0),
+        "diferencia": float(turno["diferencia_efectivo"] or 0) if turno["diferencia_efectivo"] is not None else 0.0,
+        "total_qr": float(turno["total_qr_cobrado"] or 0),
+        "total_transferencia": float(turno["total_transferencia_cobrado"] or 0),
+        "total_recaudado": float(turno["total_recaudado"] or 0),
+        "cantidad_transacciones": int(turno["total_transacciones"] or len(recibos)),
+        "observacion_apertura": turno["observacion_apertura"],
+        "observacion_cierre": turno["observacion_cierre"],
+        "recibos": [
+            {
+                "numero_recibo": r["numero_recibo"],
+                "hora": r["creado_en"].strftime("%H:%M") if r["creado_en"] else "—",
+                "concepto": r["concepto"],
+                "estudiante_nombre": r["estudiante_nombre"],
+                "metodo_pago": r["metodo_pago"],
+                "monto": float(r["monto"] or 0),
+            }
+            for r in recibos
+        ]
+    }
+
+    pdf_bytes = generar_acta_arqueo_caja_pdf(datos)
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"inline; filename=Acta_Arqueo_Turno_{turno_id}.pdf"
+        }
+    )
+
 
 
 
