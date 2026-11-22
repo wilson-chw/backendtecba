@@ -5,7 +5,7 @@ from app.schemas.docentes import AsignacionCreate, AsignacionRead, DocenteCreate
 
 _SELECT_DOCENTE = """
     SELECT d.id, d.codigo_docente, d.nombres, d.apellidos, d.cedula_identidad,
-           d.emision_ci, d.phone, d.correo::text AS correo, d.profesion,
+           d.emision_ci, d.phone, COALESCE(d.correo::text, u.correo::text) AS correo, d.profesion,
            d.activo, d.creado_en, d.actualizado_en,
            u.nombre_usuario, u.id AS usuario_id
     FROM sgetecba.docentes d
@@ -89,6 +89,8 @@ def list_docentes(
                 OR COALESCE(d.apellidos, '') ILIKE :search
                 OR COALESCE(d.cedula_identidad, '') ILIKE :search
                 OR COALESCE(d.codigo_docente, '') ILIKE :search
+                OR COALESCE(d.correo, '') ILIKE :search
+                OR COALESCE(u.correo, '') ILIKE :search
                 OR COALESCE(u.nombre_usuario, '') ILIKE :search
             )
         """)

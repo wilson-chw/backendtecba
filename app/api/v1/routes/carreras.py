@@ -25,9 +25,11 @@ _ALLOWED_UPDATE_FIELDS = {"codigo", "nombre", "nombre_oficial", "duracion", "act
 
 _SELECT_CARRERA = """
     SELECT c.id, c.codigo, c.nombre, c.nombre_oficial, c.duracion, c.activo,
-           c.modalidad_academica_id, c.facultad_id, f.nombre AS facultad_nombre
+           c.modalidad_academica_id, ma.nombre AS modalidad_nombre,
+           c.facultad_id, f.nombre AS facultad_nombre
     FROM sgetecba.carreras c
     LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id AND f.eliminado_en IS NULL
+    LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = c.modalidad_academica_id
 """
 
 
@@ -36,14 +38,26 @@ def get_carreras(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=500),
     facultad_id: int | None = Query(default=None),
+    modalidad_academica_id: int | None = Query(default=None),
+    periodo_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*_ROLES_CARRERA_READ)),
 ) -> PaginatedResponse[CarreraRead]:
     extra = ""
     params: dict = {"offset": (page - 1) * page_size, "limit": page_size}
     if facultad_id is not None:
-        extra = " AND c.facultad_id = :facultad_id"
+        extra += " AND c.facultad_id = :facultad_id"
         params["facultad_id"] = facultad_id
+    if modalidad_academica_id is not None:
+        extra += " AND c.modalidad_academica_id = :modalidad_academica_id"
+        params["modalidad_academica_id"] = modalidad_academica_id
+    if periodo_id is not None:
+        extra += """ AND (
+            c.modalidad_academica_id = (SELECT p.modalidad_academica_id FROM sgetecba.periodos_academicos p WHERE p.id = :periodo_id)
+            OR EXISTS (SELECT 1 FROM sgetecba.ofertas_asignaturas oa WHERE oa.carrera_id = c.id AND oa.periodo_academico_id = :periodo_id)
+            OR EXISTS (SELECT 1 FROM sgetecba.planes_pago_estudiante pp WHERE pp.carrera_id = c.id AND pp.periodo_academico_id = :periodo_id)
+        )"""
+        params["periodo_id"] = periodo_id
 
     total = db.execute(
         text(f"SELECT COUNT(*) FROM sgetecba.carreras c WHERE c.eliminado_en IS NULL{extra}"),

@@ -40,6 +40,7 @@ class CarreraRead(BaseModel):
     duracion: str | None = None
     activo: bool = True
     modalidad_academica_id: int | None = None
+    modalidad_nombre: str | None = None
     facultad_id: int | None = None
     facultad_nombre: str | None = None
 
