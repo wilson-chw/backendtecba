@@ -4,22 +4,36 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.core.roles import ATTENDANCE_WRITE_ROLES, SESSION_ROLES
+from app.core.roles import ACADEMIC_WRITE_ROLES, ATTENDANCE_READ_ROLES, ATTENDANCE_WRITE_ROLES, SESSION_ROLES
 from app.crud.sesiones_crud import (
     cambiar_estado_sesion,
+    confirmar_asistencia_asistente,
+    create_licencia,
     create_sesion,
+    delete_licencia,
     delete_sesion,
     get_alumnos_para_sesion,
     get_sesion_by_id,
+    guardar_asistencia_docente,
+    list_licencias,
     list_sesiones,
+    obtener_o_crear_sesion_hoy,
     update_sesion,
 )
-from app.schemas.sesiones import AlumnoParaSesionRead, SesionCreate, SesionRead, SesionUpdate
+from app.schemas.sesiones import (
+    AlumnoParaSesionRead,
+    ConfirmarAsistenciaAsistentePayload,
+    GuardarAsistenciaDocentePayload,
+    LicenciaCreate,
+    LicenciaRead,
+    SesionCreate,
+    SesionRead,
+    SesionUpdate,
+)
 from app.services.planilla_pdf import generar_planilla_sesion
 
 router = APIRouter()
@@ -35,44 +49,6 @@ def listar_sesiones(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*SESSION_ROLES)),
 ) -> list[SesionRead]:
-    if sin_asistencia and oferta_asignatura_id:
-        rows = db.execute(text("""
-            SELECT
-                sa.id,
-                sa.oferta_asignatura_id,
-                sa.asignacion_docente_id,
-                sa.fecha_clase,
-                sa.hora_inicio,
-                sa.hora_fin,
-                sa.estado_sesion,
-                sa.creado_en,
-                sa.actualizado_en,
-                a.nombre  AS asignatura_nombre,
-                CONCAT(d.nombres, ' ', d.apellidos) AS docente_nombre
-            FROM sgetecba.sesiones_asistencia sa
-            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
-            JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
-            LEFT JOIN sgetecba.asignaciones_docente ad ON ad.id = sa.asignacion_docente_id
-            LEFT JOIN sgetecba.docentes d ON d.id = ad.docente_id
-            WHERE sa.oferta_asignatura_id = :oferta_id
-              AND sa.eliminado_en IS NULL
-              AND sa.estado_sesion != 'CANCELADA'
-              AND NOT EXISTS (
-                SELECT 1
-                FROM sgetecba.detalle_asistencia da
-                WHERE da.sesion_asistencia_id = sa.id
-                  AND da.eliminado_en IS NULL
-              )
-            ORDER BY sa.fecha_clase ASC
-        """), {"oferta_id": oferta_asignatura_id}).mappings().all()
-        result = []
-        for r in rows:
-            try:
-                result.append(SesionRead.model_validate(dict(r)))
-            except Exception:
-                pass
-        return result
-
     return list_sesiones(
         db=db,
         oferta_asignatura_id=oferta_asignatura_id,
@@ -82,17 +58,63 @@ def listar_sesiones(
     )
 
 
+@router.get("/hoy", response_model=SesionRead)
+def sesion_de_hoy(
+    oferta_asignatura_id: int = Query(...),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*SESSION_ROLES)),
+) -> SesionRead:
+    """Obtiene la sesión de clase de la fecha actual para la oferta, o la inicializa si aún no existe."""
+    return obtener_o_crear_sesion_hoy(
+        db=db,
+        oferta_asignatura_id=oferta_asignatura_id,
+        user_id=current_user.get("user_id"),
+    )
+
+
 @router.post("", response_model=SesionRead, status_code=status.HTTP_201_CREATED)
 def crear_sesion(
     data: SesionCreate,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*SESSION_ROLES)),
+    current_user: dict = Depends(require_roles(*SESSION_ROLES)),
 ) -> SesionRead:
-    try:
-        return create_sesion(db=db, data=data)
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Conflicto al crear la sesión.") from exc
+    return create_sesion(db=db, data=data, user_id=current_user.get("user_id"))
+
+
+@router.get("/licencias", response_model=list[LicenciaRead])
+def listar_licencias(
+    estudiante_id: int | None = Query(default=None),
+    fecha: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ATTENDANCE_READ_ROLES)),
+) -> list[LicenciaRead]:
+    """Lista las licencias y permisos registrados por la Asistente Académica."""
+    return list_licencias(db=db, estudiante_id=estudiante_id, fecha=fecha)
+
+
+@router.post("/licencias", response_model=LicenciaRead, status_code=status.HTTP_201_CREATED)
+def registrar_licencia(
+    data: LicenciaCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> LicenciaRead:
+    """Registra un permiso/licencia previo para un estudiante."""
+    if data.fecha_fin < data.fecha_inicio:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La fecha de fin no puede ser anterior a la fecha de inicio.",
+        )
+    return create_licencia(db=db, data=data, user_id=current_user["user_id"])
+
+
+@router.delete("/licencias/{licencia_id}", status_code=status.HTTP_204_NO_CONTENT)
+def anular_licencia(
+    licencia_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> None:
+    if not delete_licencia(db=db, licencia_id=licencia_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Licencia no encontrada.")
 
 
 @router.get("/{sesion_id}", response_model=SesionRead)
@@ -123,7 +145,7 @@ def editar_sesion(
 @router.patch("/{sesion_id}/estado", response_model=SesionRead)
 def cambiar_estado(
     sesion_id: int,
-    estado: Literal["PROGRAMADA", "ABIERTA", "CERRADA", "CANCELADA"],
+    estado: str,
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ATTENDANCE_WRITE_ROLES)),
 ) -> SesionRead:
@@ -131,23 +153,80 @@ def cambiar_estado(
     if not sesion:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
 
-    transiciones_validas: dict[str, list[str]] = {
-        "PROGRAMADA": ["ABIERTA", "CANCELADA"],
-        "ABIERTA":    ["CERRADA", "CANCELADA"],
-        "CERRADA":    ["ABIERTA"],
-        "CANCELADA":  [],
-    }
-    estado_actual = sesion.estado_sesion or "PROGRAMADA"
-    if estado not in transiciones_validas.get(estado_actual, []):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"No se puede cambiar de '{estado_actual}' a '{estado}'.",
-        )
-
     resultado = cambiar_estado_sesion(db=db, sesion_id=sesion_id, estado=estado)
     if not resultado:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
     return resultado
+
+
+@router.get("/{sesion_id}/alumnos", response_model=list[AlumnoParaSesionRead])
+def alumnos_para_pasar_lista(
+    sesion_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*SESSION_ROLES)),
+) -> list[AlumnoParaSesionRead]:
+    sesion = get_sesion_by_id(db=db, sesion_id=sesion_id)
+    if not sesion:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
+    return get_alumnos_para_sesion(db=db, sesion_id=sesion_id)
+
+
+@router.post("/{sesion_id}/guardar-docente", response_model=SesionRead)
+def guardar_lista_docente(
+    sesion_id: int,
+    payload: GuardarAsistenciaDocentePayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*SESSION_ROLES)),
+) -> SesionRead:
+    """Toma rápida del docente: marca Presente o Falta alumno por alumno y deja la sesión en Pendiente de Confirmación."""
+    sesion = get_sesion_by_id(db=db, sesion_id=sesion_id)
+    if not sesion:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
+
+    # Solo ADMIN puede guardar sobre una sesión ya confirmada o pendiente de confirmación
+    rol_actual = current_user.get("role_code", "")
+    if sesion.estado_sesion in ("PENDIENTE_CONFIRMACION", "CONFIRMADA", "CONFIRMADA_SIN_DOCENTE"):
+        if rol_actual != "ADMIN":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"La sesión ya está en estado '{sesion.estado_sesion}'. Solo el Administrador puede modificarla.",
+            )
+
+    return guardar_asistencia_docente(
+        db=db,
+        sesion_id=sesion_id,
+        payload=payload,
+        user_id=current_user.get("user_id", 0),
+    )
+
+
+@router.post("/{sesion_id}/confirmar-asistente", response_model=SesionRead)
+def confirmar_lista_asistente(
+    sesion_id: int,
+    payload: ConfirmarAsistenciaAsistentePayload,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> SesionRead:
+    """La Asistente confirma el aula (cambia a verde). Permite rectificar alumnos (ej: de Presente a Falta/Retraso)."""
+    sesion = get_sesion_by_id(db=db, sesion_id=sesion_id)
+    if not sesion:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
+
+    # Sesiones ya CONFIRMADAS solo pueden ser editadas por ADMIN
+    rol_actual = current_user.get("role_code", "")
+    if sesion.estado_sesion in ("CONFIRMADA", "CONFIRMADA_SIN_DOCENTE"):
+        if rol_actual != "ADMIN":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"El aula ya fue confirmada. Solo el Administrador puede re-confirmarla o editarla.",
+            )
+
+    return confirmar_asistencia_asistente(
+        db=db,
+        sesion_id=sesion_id,
+        payload=payload,
+        user_id=current_user.get("user_id", 0),
+    )
 
 
 @router.get("/{sesion_id}/planilla-pdf")
@@ -176,15 +255,3 @@ def eliminar_sesion(
 ) -> None:
     if not delete_sesion(db=db, sesion_id=sesion_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
-
-
-@router.get("/{sesion_id}/alumnos", response_model=list[AlumnoParaSesionRead])
-def alumnos_para_pasar_lista(
-    sesion_id: int,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*SESSION_ROLES)),
-) -> list[AlumnoParaSesionRead]:
-    sesion = get_sesion_by_id(db=db, sesion_id=sesion_id)
-    if not sesion:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")
-    return get_alumnos_para_sesion(db=db, sesion_id=sesion_id)

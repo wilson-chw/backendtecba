@@ -193,7 +193,7 @@ def reporte_asistencias(
             COUNT(DISTINCT sa.id)                                                   AS total_sesiones,
             COUNT(CASE WHEN ea.cuenta_como_falta = false AND da.id IS NOT NULL THEN 1 END) AS total_presentes,
             COUNT(CASE WHEN ea.cuenta_como_falta = true THEN 1 END)                AS total_faltas,
-            COUNT(CASE WHEN ea.codigo = 'LICENCIA' THEN 1 END)                     AS total_licencias,
+            COUNT(CASE WHEN ea.codigo IN ('JUSTIFICADO', 'LICENCIA') THEN 1 END)   AS total_licencias,
             ROUND(
                 COUNT(CASE WHEN ea.cuenta_como_falta = false AND da.id IS NOT NULL THEN 1 END)::numeric
                 * 100.0 / NULLIF(COUNT(DISTINCT sa.id), 0), 1
@@ -232,6 +232,8 @@ def get_asistencias(
     page_size: int = Query(default=20, ge=1, le=100),
     fecha_desde: date | None = Query(default=None),
     fecha_hasta: date | None = Query(default=None),
+    carrera_id: int | None = Query(default=None),
+    periodo_academico_id: int | None = Query(default=None),
     oferta_asignatura_id: int | None = Query(default=None),
     sesion_asistencia_id: int | None = Query(default=None, description="Filtrar por sesión específica"),
     estudiante_id: int | None = Query(default=None),
@@ -253,6 +255,12 @@ def get_asistencias(
     if fecha_hasta:
         filters.append("sa.fecha_clase <= :fecha_hasta")
         params["fecha_hasta"] = fecha_hasta
+    if carrera_id:
+        filters.append("oa.carrera_id = :carrera_id")
+        params["carrera_id"] = carrera_id
+    if periodo_academico_id:
+        filters.append("oa.periodo_academico_id = :periodo_academico_id")
+        params["periodo_academico_id"] = periodo_academico_id
     if oferta_asignatura_id:
         filters.append("sa.oferta_asignatura_id = :oferta_asignatura_id")
         params["oferta_asignatura_id"] = oferta_asignatura_id

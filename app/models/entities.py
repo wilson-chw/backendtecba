@@ -2,7 +2,7 @@ from datetime import datetime
 from sqlalchemy import (
     BOOLEAN, DATE, SMALLINT, TIME, BigInteger, Integer,
     ForeignKey, SmallInteger, Text, UniqueConstraint,
-    DateTime, Numeric,
+    DateTime, Numeric, func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -427,6 +427,15 @@ class SesionAsistencia(Base):
     clase_planificada_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("sgetecba.clases_planificadas.id", ondelete="SET NULL")
     )
+    docente_asistio: Mapped[bool] = mapped_column(BOOLEAN, nullable=False, default=True)
+    verificado_por: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sgetecba.usuarios.id", ondelete="SET NULL")
+    )
+    verificado_en: Mapped[str | None] = mapped_column(DateTime(timezone=True))
+    conteo_presentes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    conteo_faltas: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    conteo_retrasos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    conteo_licencias: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     oferta_asignatura: Mapped["OfertaAsignatura"] = relationship(back_populates="sesiones")
     asignacion_docente: Mapped["AsignacionDocente | None"] = relationship(back_populates="sesiones")
@@ -454,11 +463,38 @@ class DetalleAsistencia(Base):
     registrado_por: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("sgetecba.usuarios.id", ondelete="SET NULL")
     )
+    modificado_por_asistente: Mapped[bool] = mapped_column(BOOLEAN, nullable=False, default=False)
+    estado_original_docente_id: Mapped[int | None] = mapped_column(
+        SMALLINT, ForeignKey("sgetecba.estados_asistencia.id", ondelete="SET NULL")
+    )
 
     sesion: Mapped["SesionAsistencia"] = relationship(back_populates="detalles")
     inscripcion: Mapped["Inscripcion"] = relationship(back_populates="detalles_asistencia")
     estudiante: Mapped["Estudiante"] = relationship(back_populates="detalles_asistencia")
     faltas: Mapped[list["Falta"]] = relationship(back_populates="detalle_asistencia")
+
+
+class LicenciaEstudiante(Base):
+    __tablename__ = "licencias_estudiantes"
+    __table_args__ = {"schema": "sgetecba", "extend_existing": True}
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    estudiante_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sgetecba.estudiantes.id", ondelete="RESTRICT"), nullable=False
+    )
+    fecha_inicio: Mapped[str] = mapped_column(DATE, nullable=False)
+    fecha_fin: Mapped[str] = mapped_column(DATE, nullable=False)
+    motivo: Mapped[str] = mapped_column(Text, nullable=False)
+    documento_adjunto: Mapped[str | None] = mapped_column(Text)
+    registrado_por: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sgetecba.usuarios.id", ondelete="SET NULL")
+    )
+    activo: Mapped[bool] = mapped_column(BOOLEAN, nullable=False, default=True)
+    creado_en: Mapped[str] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    actualizado_en: Mapped[str] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    eliminado_en: Mapped[str | None] = mapped_column(DateTime(timezone=True))
+
+    estudiante: Mapped["Estudiante"] = relationship()
 
 
 class Falta(Base):
