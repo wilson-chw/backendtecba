@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_WRITE_ROLES, ATTENDANCE_READ_ROLES, ATTENDANCE_WRITE_ROLES, SESSION_ROLES
+from app.realtime.service import ATTENDANCE_ROLE_CODES, emit_entity_event
 from app.crud.sesiones_crud import (
     cambiar_estado_sesion,
     confirmar_asistencia_asistente,
@@ -192,12 +193,21 @@ def guardar_lista_docente(
                 detail=f"La sesión ya está en estado '{sesion.estado_sesion}'. Solo el Administrador puede modificarla.",
             )
 
-    return guardar_asistencia_docente(
+    resultado = guardar_asistencia_docente(
         db=db,
         sesion_id=sesion_id,
         payload=payload,
         user_id=current_user.get("user_id", 0),
     )
+    emit_entity_event(
+        entity="sesion_asistencia",
+        action="saved_by_docente",
+        record_id=sesion_id,
+        user_id=current_user.get("user_id", 0),
+        module="asistencias",
+        allowed_role_codes=ATTENDANCE_ROLE_CODES,
+    )
+    return resultado
 
 
 @router.post("/{sesion_id}/confirmar-asistente", response_model=SesionRead)
@@ -221,12 +231,21 @@ def confirmar_lista_asistente(
                 detail=f"El aula ya fue confirmada. Solo el Administrador puede re-confirmarla o editarla.",
             )
 
-    return confirmar_asistencia_asistente(
+    resultado = confirmar_asistencia_asistente(
         db=db,
         sesion_id=sesion_id,
         payload=payload,
         user_id=current_user.get("user_id", 0),
     )
+    emit_entity_event(
+        entity="sesion_asistencia",
+        action="confirmed",
+        record_id=sesion_id,
+        user_id=current_user.get("user_id", 0),
+        module="asistencias",
+        allowed_role_codes=ATTENDANCE_ROLE_CODES,
+    )
+    return resultado
 
 
 @router.get("/{sesion_id}/planilla-pdf")
