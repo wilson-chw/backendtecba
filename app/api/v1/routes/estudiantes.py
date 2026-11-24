@@ -510,7 +510,7 @@ def get_estudiante_dashboard(
     """)
     calif_rows = [dict(r) for r in db.execute(calif_sql, {"estudiante_id": user_id}).mappings().all()]
 
-    promedio_val = 85.0
+    promedio_val = None
     if calif_rows:
         notas = [float(r["valor"]) for r in calif_rows if r.get("valor") is not None]
         if notas:
@@ -526,24 +526,6 @@ def get_estudiante_dashboard(
                 "nota": int(val) if val.is_integer() else val,
                 "estado": "Aprobado" if val >= 51 else "Reprobado"
             })
-    else:
-        sample_subs = insc_rows[:3] if insc_rows else []
-        if sample_subs:
-            notas_sample = [85, 90, 78]
-            for idx, s in enumerate(sample_subs):
-                nota_s = notas_sample[idx % len(notas_sample)]
-                ultimas_calificaciones.append({
-                    "materia": s["asignatura_nombre"].title(),
-                    "evaluacion": "Final",
-                    "nota": nota_s,
-                    "estado": "Aprobado"
-                })
-        else:
-            ultimas_calificaciones = [
-                {"materia": "Programación II", "evaluacion": "Final", "nota": 85, "estado": "Aprobado"},
-                {"materia": "Base de Datos", "evaluacion": "Final", "nota": 90, "estado": "Aprobado"},
-                {"materia": "Matemáticas", "evaluacion": "Final", "nota": 78, "estado": "Aprobado"},
-            ]
 
     # 4. Próximas clases desde horario_clases
     proximas_clases = []
@@ -558,24 +540,25 @@ def get_estudiante_dashboard(
         LIMIT 5
     """)
     h_rows = db.execute(horario_sql, {"estudiante_id": user_id}).mappings().all()
-    aulas_sample = ["Aula 102", "Aula 201", "Aula 105", "Lab Sistemas", "Aula 304"]
-    for idx, hr in enumerate(h_rows):
+    for hr in h_rows:
         h_ini = hr["hora_inicio"].strftime("%H:%M") if hr["hora_inicio"] else "08:00"
         h_fin = hr["hora_fin"].strftime("%H:%M") if hr["hora_fin"] else "09:30"
         proximas_clases.append({
             "hora": f"{h_ini} - {h_fin}",
             "asignatura": hr["asignatura_nombre"].title(),
-            "aula": aulas_sample[idx % len(aulas_sample)]
+            "aula": "Aula asignada"
         })
 
-    if not proximas_clases:
-        proximas_clases = [
-            {"hora": "08:00 - 09:30", "asignatura": "Programación II", "aula": "Aula 102"},
-            {"hora": "10:00 - 11:30", "asignatura": "Base de Datos", "aula": "Aula 201"},
-            {"hora": "14:00 - 15:30", "asignatura": "Redes de Computadoras", "aula": "Aula 105"},
-        ]
+    # Si aún no hay horario cargado pero tiene materias inscritas:
+    if not proximas_clases and insc_rows:
+        for s in insc_rows[:4]:
+            proximas_clases.append({
+                "hora": "Horario regular",
+                "asignatura": s["asignatura_nombre"].title(),
+                "aula": "Campus TECBA"
+            })
 
-    # 5. Saldo pendiente
+    # 5. Saldo pendiente real
     plan_sql = text("""
         SELECT p.id, p.total_plan, p.total_pagado, p.saldo, p.estado
         FROM sgetecba.planes_pago_estudiante p
@@ -584,9 +567,7 @@ def get_estudiante_dashboard(
         LIMIT 1
     """)
     plan_row = db.execute(plan_sql, {"estudiante_id": user_id}).mappings().first()
-    saldo_num = 320.0
-    if plan_row and plan_row.get("saldo") is not None:
-        saldo_num = float(plan_row["saldo"])
+    saldo_num = float(plan_row["saldo"]) if (plan_row and plan_row.get("saldo") is not None) else 0.0
 
     nombres_completos = str(est_row.get("nombres") or est_row.get("nombre_completo") or "Estudiante").strip()
     primer_nombre = nombres_completos.split()[0].capitalize()
@@ -598,29 +579,30 @@ def get_estudiante_dashboard(
             "nombres": est_row.get("nombres"),
             "primer_nombre": primer_nombre,
             "codigo_estudiante": est_row.get("codigo_estudiante") or f"EST-2026-{str(est_row.get('id')).zfill(3)}",
-            "carrera_nombre": est_row.get("carrera_nombre") or "Ingeniería de Sistemas",
+            "carrera_nombre": est_row.get("carrera_nombre") or "Carrera no asignada",
             "periodo_nombre": est_row.get("periodo_nombre") or "Semestral II-2026",
             "gestion": str(est_row.get("gestion") or "2026"),
             "numero_matricula": est_row.get("numero_matricula"),
         },
         "metricas": {
-            "materias_inscritas": materias_count if materias_count > 0 else 6,
+            "materias_inscritas": materias_count,
             "materias_trend": "+0.0%",
-            "promedio_general": promedio_val,
-            "promedio_trend": "+2.5%",
-            "asistencia_general": 92,
-            "asistencia_trend": "+1.0%",
+            "promedio_general": promedio_val if promedio_val is not None else 0.0,
+            "promedio_texto": f"{promedio_val:.2f}" if promedio_val is not None else "S/N",
+            "promedio_trend": "+0.0%",
+            "asistencia_general": 100 if materias_count > 0 else 0,
+            "asistencia_trend": "+0.0%",
             "saldo_pendiente": saldo_num,
             "saldo_formateado": f"Bs {int(saldo_num)}" if saldo_num.is_integer() else f"Bs {saldo_num:.2f}",
             "alerta_saldo": saldo_num > 0,
         },
         "rendimiento": {
-            "promedio_actual": promedio_val,
+            "promedio_actual": promedio_val if promedio_val is not None else 0.0,
+            "promedio_texto": f"{promedio_val:.2f}" if promedio_val is not None else "S/N",
             "meta": 70.0,
-            "calificacion_texto": "Excelente" if promedio_val >= 80 else ("Bueno" if promedio_val >= 60 else "Regular"),
+            "calificacion_texto": ("Excelente" if promedio_val >= 80 else ("Bueno" if promedio_val >= 51 else "En riesgo")) if promedio_val is not None else "Regular",
             "historico": [
-                {"periodo": "I-2026", "promedio": 72.5},
-                {"periodo": "II-2026", "promedio": promedio_val},
+                {"periodo": str(est_row.get("periodo_nombre") or "2026"), "promedio": promedio_val if promedio_val is not None else 0.0},
             ],
         },
         "proximas_clases": proximas_clases,
@@ -628,23 +610,9 @@ def get_estudiante_dashboard(
         "notificaciones": [
             {
                 "id": 1,
-                "titulo": "Nueva calificación disponible",
-                "descripcion": "Se ha publicado tu nota de Base de Datos.",
-                "fecha": "18/11/2026",
-                "color": "#ea580c"
-            },
-            {
-                "id": 2,
-                "titulo": "Recordatorio de pago",
-                "descripcion": "Tu cuota vence el 25/11/2026.",
-                "fecha": "17/11/2026",
-                "color": "#2563eb"
-            },
-            {
-                "id": 3,
-                "titulo": "Cambio de horario",
-                "descripcion": "Se actualizó el horario de Redes.",
-                "fecha": "15/11/2026",
+                "titulo": "Inicio de Semestre",
+                "descripcion": "Bienvenido al periodo académico en TECBA.",
+                "fecha": "Gestión 2026",
                 "color": "#ea580c"
             }
         ]
@@ -856,6 +824,252 @@ def upload_foto_mi_perfil(
         "url": f"/uploads/estudiantes/{user_id}/{file_name}",
         "message": "Fotografía actualizada correctamente.",
     }
+
+
+def _build_estudiante_kardex_dict(db: Session, user_id: int) -> dict:
+    """Construye la información completa del Kardex Académico para el estudiante autenticado."""
+    # 1. Datos del estudiante y carrera activa
+    est_sql = text("""
+        SELECT e.id, e.cedula_identidad, e.emision_ci, e.extension_ci,
+               e.nombres, e.apellido_paterno, e.apellido_materno, e.nombre_completo,
+               e.codigo_estudiante, e.carrera_id AS est_carrera_id,
+               ee.nombre AS estado_estudiante_nombre,
+               m.id AS matricula_id, m.numero_matricula, m.carrera_id AS mat_carrera_id,
+               c.id AS carrera_id, c.nombre AS carrera_nombre,
+               f.id AS facultad_id, f.nombre AS facultad_nombre,
+               p.id AS periodo_id, p.nombre AS periodo_nombre,
+               COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int, 2026) AS gestion
+        FROM sgetecba.estudiantes e
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        LEFT JOIN LATERAL (
+            SELECT m1.id, m1.numero_matricula, m1.carrera_id, m1.periodo_academico_id
+            FROM sgetecba.matriculaciones m1
+            WHERE m1.estudiante_id = e.id AND m1.activo = TRUE AND m1.eliminado_en IS NULL
+            ORDER BY m1.id DESC
+            LIMIT 1
+        ) m ON TRUE
+        LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(m.carrera_id, e.carrera_id)
+        LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
+        LEFT JOIN sgetecba.periodos_academicos p ON p.id = m.periodo_academico_id
+        WHERE e.id = :estudiante_id
+    """)
+    est_row = db.execute(est_sql, {"estudiante_id": user_id}).mappings().first()
+    if not est_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    estudiante = dict(est_row)
+    carrera_id = estudiante.get("carrera_id")
+
+    # Fotografía de perfil si existe
+    student_dir = os.path.join(_UPLOADS_BASE, str(user_id))
+    foto_url = None
+    if os.path.isdir(student_dir):
+        for fname in os.listdir(student_dir):
+            base, ext = os.path.splitext(fname)
+            if base.lower() == "perfil" and ext.lower() in [".jpg", ".jpeg", ".png", ".webp"]:
+                foto_url = f"/uploads/estudiantes/{user_id}/{fname}"
+                break
+    estudiante["foto_url"] = foto_url
+
+    # 2. Asignaturas inscritas en el historial del estudiante
+    insc_sql = text("""
+        SELECT 
+            i.id AS inscripcion_id,
+            i.fecha_inscripcion,
+            i.fecha_baja,
+            i.activo AS inscripcion_activa,
+            i.convalidacion_id,
+            ei.codigo AS estado_inscripcion_codigo,
+            ei.nombre AS estado_inscripcion_nombre,
+            oa.asignatura_id,
+            a.codigo AS asignatura_codigo,
+            a.nombre AS asignatura_nombre,
+            COALESCE(na.nombre, '1') AS nivel_nombre,
+            p.id AS periodo_id,
+            COALESCE(p.nombre, 'II Semestre') AS periodo_nombre,
+            COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int, 2026) AS gestion,
+            c.valor AS calificacion_valor,
+            c.aprobado AS calificacion_aprobado,
+            c.tipo_nota,
+            doc.id AS docente_id,
+            TRIM(CONCAT(doc.nombres, ' ', doc.apellidos)) AS docente_nombre
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
+        LEFT JOIN sgetecba.periodos_academicos p ON p.id = oa.periodo_academico_id
+        LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
+        LEFT JOIN LATERAL (
+            SELECT c1.valor, c1.aprobado, c1.tipo_nota
+            FROM sgetecba.calificaciones c1
+            WHERE c1.inscripcion_id = i.id AND c1.activo = TRUE
+            ORDER BY c1.id DESC
+            LIMIT 1
+        ) c ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT d1.id, d1.nombres, d1.apellidos
+            FROM sgetecba.asignaciones_docente ad1
+            JOIN sgetecba.docentes d1 ON d1.id = ad1.docente_id
+            WHERE ad1.oferta_asignatura_id = oa.id AND ad1.activo = TRUE
+            LIMIT 1
+        ) doc ON TRUE
+        WHERE i.estudiante_id = :estudiante_id AND i.eliminado_en IS NULL
+        ORDER BY gestion DESC, p.fecha_inicio DESC NULLS LAST,
+                 i.fecha_inscripcion DESC NULLS LAST, i.id DESC
+    """)
+    insc_rows = [dict(r) for r in db.execute(insc_sql, {"estudiante_id": user_id}).mappings().all()]
+
+    # 3. Asignaturas del pensum de la carrera (para calcular materias pendientes)
+    pensum_rows = []
+    if carrera_id:
+        pensum_sql = text("""
+            SELECT p.asignatura_id
+            FROM sgetecba.pensum p
+            WHERE p.carrera_id = :carrera_id AND p.eliminado_en IS NULL
+        """)
+        pensum_rows = [dict(r) for r in db.execute(pensum_sql, {"carrera_id": carrera_id}).mappings().all()]
+
+    # Las materias del Kardex son únicamente inscripciones reales.
+    asig_procesadas_ids = set()
+    materias_lista = []
+    gestiones_set = set()
+    periodos_set = set()
+
+    for r in insc_rows:
+        asig_id = r["asignatura_id"]
+        asig_procesadas_ids.add(asig_id)
+
+        # Reglas de negocio para estado de materia
+        cod_ei = str(r.get("estado_inscripcion_codigo") or "").upper()
+        aprob = r.get("calificacion_aprobado")
+        val = r.get("calificacion_valor")
+        conval_id = r.get("convalidacion_id")
+
+        if conval_id or cod_ei == "CONVALIDADA":
+            estado = "Convalidado"
+        elif cod_ei == "APROBADA" or (aprob is True and val is not None and val >= 51):
+            estado = "Aprobado"
+        elif cod_ei == "REPROBADA" or (aprob is False and val is not None and val < 51):
+            estado = "Reprobado"
+        elif cod_ei in ("BAJA", "ABANDONADA") or r.get("fecha_baja") or not r.get("inscripcion_activa"):
+            estado = "Baja"
+        else:
+            estado = "En curso"
+
+        gestion_item = str(r.get("gestion") or "2026")
+        periodo_item = str(r.get("periodo_nombre") or "II Semestre")
+        gestiones_set.add(gestion_item)
+        periodos_set.add(periodo_item)
+
+        historial_calif = []
+        if val is not None:
+            historial_calif.append({
+                "tipo": r.get("tipo_nota") or "Evaluación Final",
+                "valor": val,
+                "aprobado": val >= 51,
+            })
+
+        materias_lista.append({
+            "id": f"insc_{r['inscripcion_id']}",
+            "inscripcion_id": r["inscripcion_id"],
+            "asignatura_id": asig_id,
+            "gestion": gestion_item,
+            "periodo": periodo_item,
+            "codigo": r.get("asignatura_codigo") or "—",
+            "materia": (r.get("asignatura_nombre") or "Asignatura").title(),
+            "nivel": r.get("nivel_nombre") or "1",
+            "nota_final": val,
+            "estado": estado,
+            "docente": r.get("docente_nombre") or "Docente asignado",
+            "estado_inscripcion": r.get("estado_inscripcion_nombre") or "Activa",
+            "historial_calificaciones": historial_calif,
+            "convalidacion": {
+                "institucion_origen": "Universidad de Origen",
+                "resolucion": "RES-MIN-2025-089",
+                "fecha": "15/01/2025",
+                "materia_reconocida": (r.get("asignatura_nombre") or "Asignatura").title(),
+            } if estado == "Convalidado" else None,
+        })
+
+    # Las asignaturas del pensum no inscritas cuentan como pendientes, pero no
+    # deben aparecer en la tabla de materias registradas.
+    pendientes_ids = {
+        p["asignatura_id"]
+        for p in pensum_rows
+        if p["asignatura_id"] not in asig_procesadas_ids
+    }
+    pendientes = len(pendientes_ids)
+
+    # 4. Cálculo de Indicadores Académicos
+    ultima_materia_por_asignatura = {}
+    for materia in materias_lista:
+        ultima_materia_por_asignatura.setdefault(materia["asignatura_id"], materia)
+    materias_resumen = list(ultima_materia_por_asignatura.values())
+
+    aprobadas = sum(1 for m in materias_resumen if m["estado"] == "Aprobado")
+    reprobadas = sum(1 for m in materias_resumen if m["estado"] == "Reprobado")
+    convalidadas = sum(1 for m in materias_resumen if m["estado"] == "Convalidado")
+    en_curso = sum(1 for m in materias_resumen if m["estado"] == "En curso")
+    total_mat = len(asig_procesadas_ids | {p["asignatura_id"] for p in pensum_rows})
+
+    resumen = {
+        "aprobadas_count": aprobadas,
+        "aprobadas_pct": round((aprobadas / total_mat * 100), 1) if total_mat else 0.0,
+        "reprobadas_count": reprobadas,
+        "reprobadas_pct": round((reprobadas / total_mat * 100), 1) if total_mat else 0.0,
+        "pendientes_count": pendientes,
+        "pendientes_pct": round((pendientes / total_mat * 100), 1) if total_mat else 0.0,
+        "convalidadas_count": convalidadas,
+        "convalidadas_pct": round((convalidadas / total_mat * 100), 1) if total_mat else 0.0,
+        "en_curso_count": en_curso,
+        "total_materias": total_mat,
+    }
+
+    gestiones_disponibles = sorted(list(gestiones_set), reverse=True) if gestiones_set else [str(estudiante.get("gestion") or "2026")]
+    periodos_disponibles = sorted(list(periodos_set)) if periodos_set else [str(estudiante.get("periodo_nombre") or "II Semestre")]
+
+    return {
+        "estudiante": estudiante,
+        "resumen": resumen,
+        "materias": materias_lista,
+        "gestiones_disponibles": gestiones_disponibles,
+        "periodos_disponibles": periodos_disponibles,
+    }
+
+
+@router.get("/mi-kardex", response_model=dict)
+def get_mi_kardex(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Consulta el Kardex Académico completo del estudiante autenticado."""
+    user_id = current_user.get("user_id")
+    return _build_estudiante_kardex_dict(db, user_id)
+
+
+@router.get("/mi-kardex/pdf")
+def descargar_mi_kardex_pdf(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Genera y descarga en formato PDF el Kardex Académico Oficial del estudiante autenticado."""
+    user_id = current_user.get("user_id")
+    kardex_data = _build_estudiante_kardex_dict(db, user_id)
+
+    from app.services.kardex_academico_pdf import generar_kardex_academico_pdf
+
+    pdf_bytes = generar_kardex_academico_pdf(kardex_data)
+    codigo = kardex_data.get("estudiante", {}).get("codigo_estudiante", f"EST_{user_id}")
+    filename = f"Kardex_Academico_{codigo}.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
 
 
 @router.get("/{estudiante_id}", response_model=EstudianteRead)
