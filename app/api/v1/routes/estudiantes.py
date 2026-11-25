@@ -1072,6 +1072,310 @@ def descargar_mi_kardex_pdf(
     )
 
 
+def _build_estudiante_horario_dict(
+    db: Session,
+    user_id: int,
+    periodo_id: Optional[int] = None,
+    student_identifier: Optional[str] = None,
+) -> dict:
+    """Construye la información completa del Horario Académico para el estudiante autenticado."""
+    # 1. Datos personales y académicos del estudiante
+    if student_identifier:
+        ident_clean = str(student_identifier).strip()
+        est_sql = text("""
+            SELECT e.id, e.cedula_identidad, e.emision_ci, e.extension_ci,
+                   e.nombres, e.apellido_paterno, e.apellido_materno, e.nombre_completo,
+                   e.codigo_estudiante,
+                   m.id AS matricula_id, m.numero_matricula,
+                   c.id AS carrera_id, c.nombre AS carrera_nombre,
+                   f.id AS facultad_id, f.nombre AS facultad_nombre,
+                   p.id AS periodo_id, p.nombre AS periodo_nombre,
+                   COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int, 2026) AS gestion,
+                   t.nombre AS turno_nombre,
+                   g.nombre AS grupo_nombre
+            FROM sgetecba.estudiantes e
+            LEFT JOIN LATERAL (
+                SELECT m1.id, m1.numero_matricula, m1.carrera_id, m1.periodo_academico_id, m1.turno_id, m1.grupo_id
+                FROM sgetecba.matriculaciones m1
+                WHERE m1.estudiante_id = e.id AND m1.activo = TRUE AND m1.eliminado_en IS NULL
+                ORDER BY m1.id DESC
+                LIMIT 1
+            ) m ON TRUE
+            LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(m.carrera_id, e.carrera_id)
+            LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
+            LEFT JOIN sgetecba.periodos_academicos p ON p.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            LEFT JOIN sgetecba.grupos g ON g.id = m.grupo_id
+            WHERE e.id = :eid
+               OR LOWER(TRIM(COALESCE(e.correo_institucional, ''))) = LOWER(TRIM(:student_identifier))
+               OR LOWER(TRIM(COALESCE(e.correo, ''))) = LOWER(TRIM(:student_identifier))
+               OR LOWER(TRIM(COALESCE(e.codigo_estudiante, ''))) = LOWER(TRIM(:student_identifier))
+               OR TRIM(COALESCE(e.cedula_identidad, '')) = TRIM(:student_identifier)
+            ORDER BY CASE WHEN e.id = :eid THEN 0 ELSE 1 END
+            LIMIT 1
+        """)
+        est_row = db.execute(est_sql, {"eid": user_id, "student_identifier": ident_clean}).mappings().first()
+    else:
+        est_sql = text("""
+            SELECT e.id, e.cedula_identidad, e.emision_ci, e.extension_ci,
+                   e.nombres, e.apellido_paterno, e.apellido_materno, e.nombre_completo,
+                   e.codigo_estudiante,
+                   m.id AS matricula_id, m.numero_matricula,
+                   c.id AS carrera_id, c.nombre AS carrera_nombre,
+                   f.id AS facultad_id, f.nombre AS facultad_nombre,
+                   p.id AS periodo_id, p.nombre AS periodo_nombre,
+                   COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int, 2026) AS gestion,
+                   t.nombre AS turno_nombre,
+                   g.nombre AS grupo_nombre
+            FROM sgetecba.estudiantes e
+            LEFT JOIN LATERAL (
+                SELECT m1.id, m1.numero_matricula, m1.carrera_id, m1.periodo_academico_id, m1.turno_id, m1.grupo_id
+                FROM sgetecba.matriculaciones m1
+                WHERE m1.estudiante_id = e.id AND m1.activo = TRUE AND m1.eliminado_en IS NULL
+                ORDER BY m1.id DESC
+                LIMIT 1
+            ) m ON TRUE
+            LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(m.carrera_id, e.carrera_id)
+            LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
+            LEFT JOIN sgetecba.periodos_academicos p ON p.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            LEFT JOIN sgetecba.grupos g ON g.id = m.grupo_id
+            WHERE e.id = :eid
+            LIMIT 1
+        """)
+        est_row = db.execute(est_sql, {"eid": user_id}).mappings().first()
+    if not est_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    estudiante = dict(est_row)
+    estudiante_id = estudiante["id"]
+
+    # Buscar fotografía de perfil
+    student_dir = os.path.join(_UPLOADS_BASE, str(estudiante_id))
+    foto_url = None
+    if os.path.isdir(student_dir):
+        for fname in os.listdir(student_dir):
+            base, ext = os.path.splitext(fname)
+            if base.lower() == "perfil" and ext.lower() in [".jpg", ".jpeg", ".png", ".webp"]:
+                foto_url = f"/uploads/estudiantes/{estudiante_id}/{fname}"
+                break
+    estudiante["foto_url"] = foto_url
+
+    # 2. Períodos académicos disponibles para este estudiante
+    per_sql = text("""
+        SELECT DISTINCT p.id, p.nombre, COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int, 2026) AS gestion
+        FROM sgetecba.periodos_academicos p
+        JOIN (
+            SELECT m.periodo_academico_id FROM sgetecba.matriculaciones m WHERE m.estudiante_id = :eid AND m.activo = TRUE AND m.eliminado_en IS NULL
+            UNION
+            SELECT oa.periodo_academico_id FROM sgetecba.inscripciones i
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+            WHERE i.estudiante_id = :eid AND i.activo = TRUE AND i.eliminado_en IS NULL
+        ) sub ON sub.periodo_academico_id = p.id
+        ORDER BY p.id DESC
+    """)
+    periodos = [dict(r) for r in db.execute(per_sql, {"eid": estudiante_id}).mappings().all()]
+
+    active_periodo_id = periodo_id or (periodos[0]["id"] if periodos else estudiante.get("periodo_id"))
+
+    # Actualizar nombre y gestión del período seleccionado
+    if active_periodo_id:
+        periodo_actual_info = next((p for p in periodos if p["id"] == active_periodo_id), None)
+        if periodo_actual_info:
+            estudiante["periodo_id"] = periodo_actual_info["id"]
+            estudiante["periodo_nombre"] = periodo_actual_info["nombre"]
+            estudiante["gestion"] = periodo_actual_info["gestion"]
+
+    # 3. Consulta de materias inscritas y sus bloques de horario
+    periodo_filter = "AND oa.periodo_academico_id = :pid" if active_periodo_id is not None else ""
+    query_params = {"eid": estudiante_id}
+    if active_periodo_id is not None:
+        query_params["pid"] = active_periodo_id
+
+    sql_rows = text(f"""
+        SELECT 
+            i.id AS inscripcion_id,
+            oa.id AS oferta_id,
+            oa.periodo_academico_id,
+            a.id AS asignatura_id,
+            a.codigo AS asignatura_codigo,
+            a.nombre AS asignatura_nombre,
+            c.nombre AS carrera_nombre,
+            COALESCE(t_oa.nombre, t_m.nombre, '') AS turno_nombre,
+            COALESCE(g_oa.nombre, g_m.nombre, '') AS grupo_nombre,
+            ei.nombre AS estado_inscripcion_nombre,
+            hc.id AS horario_id,
+            hc.dia_semana,
+            hc.hora_inicio,
+            hc.hora_fin,
+            d.id AS docente_id,
+            d.profesion AS docente_profesion,
+            d.nombres AS docente_nombres,
+            d.apellidos AS docente_apellidos
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+            AND oa.eliminado_en IS NULL
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
+        LEFT JOIN sgetecba.turnos t_oa ON t_oa.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g_oa ON g_oa.id = oa.grupo_id
+        LEFT JOIN sgetecba.matriculaciones m ON m.id = i.matriculacion_id
+        LEFT JOIN sgetecba.turnos t_m ON t_m.id = m.turno_id
+        LEFT JOIN sgetecba.grupos g_m ON g_m.id = m.grupo_id
+        LEFT JOIN sgetecba.horario_clases hc ON hc.oferta_asignatura_id = oa.id
+            AND hc.activo = TRUE AND hc.eliminado_en IS NULL
+        LEFT JOIN sgetecba.asignaciones_docente ad ON (
+            (hc.asignacion_docente_id IS NOT NULL AND ad.id = hc.asignacion_docente_id AND ad.activo = TRUE AND ad.eliminado_en IS NULL)
+            OR
+            (hc.asignacion_docente_id IS NULL AND ad.oferta_asignatura_id = oa.id AND ad.activo = TRUE AND ad.eliminado_en IS NULL)
+        )
+        LEFT JOIN sgetecba.docentes d ON d.id = ad.docente_id AND d.activo = TRUE AND d.eliminado_en IS NULL
+        WHERE i.estudiante_id = :eid
+          {periodo_filter}
+          AND i.activo = TRUE
+          AND i.eliminado_en IS NULL
+        ORDER BY hc.dia_semana ASC, hc.hora_inicio ASC, a.nombre ASC
+    """)
+    rows = [
+        dict(r)
+        for r in db.execute(sql_rows, query_params).mappings().all()
+    ]
+
+    DIAS_MAP = {1: "Lunes", 2: "Martes", 3: "Miércoles", 4: "Jueves", 5: "Viernes", 6: "Sábado", 7: "Domingo"}
+
+    horario_semanal = []
+    materias_dict = {}
+    vistos_horarios = set()
+    total_horas_semana = 0.0
+    dias_con_clases = set()
+
+    for r in rows:
+        of_id = r["oferta_id"]
+        asig_id = r["asignatura_id"]
+
+        doc_nombres = (r.get("docente_nombres") or "").strip()
+        doc_apellidos = (r.get("docente_apellidos") or "").strip()
+        doc_prof = (r.get("docente_profesion") or "").strip()
+
+        if doc_nombres or doc_apellidos:
+            doc_base = f"{doc_nombres} {doc_apellidos}".strip()
+            doc_completo = f"{doc_prof} {doc_base}".strip() if doc_prof else doc_base
+        else:
+            doc_completo = "Docente por asignar"
+
+        if of_id not in materias_dict:
+            materias_dict[of_id] = {
+                "oferta_id": of_id,
+                "asignatura_id": asig_id,
+                "codigo": r["asignatura_codigo"],
+                "nombre": r["asignatura_nombre"],
+                "carrera_nombre": r["carrera_nombre"],
+                "docente_nombre": doc_completo,
+                "turno": r["turno_nombre"] or estudiante.get("turno_nombre") or "Regular",
+                "grupo": r["grupo_nombre"] or estudiante.get("grupo_nombre") or "A",
+                "estado_inscripcion": r["estado_inscripcion_nombre"] or "Inscrito",
+                "horarios": [],
+                "horas_semanales": 0.0,
+            }
+
+        if r.get("horario_id") is not None:
+            h_id = r["horario_id"]
+            dia = r["dia_semana"]
+            dias_con_clases.add(dia)
+
+            h_ini = r["hora_inicio"]
+            h_fin = r["hora_fin"]
+            h_ini_str = h_ini.strftime("%H:%M") if hasattr(h_ini, "strftime") else str(h_ini)[:5]
+            h_fin_str = h_fin.strftime("%H:%M") if hasattr(h_fin, "strftime") else str(h_fin)[:5]
+
+            dur = 0.0
+            if hasattr(h_ini, "hour") and hasattr(h_fin, "hour"):
+                dur = ((h_fin.hour * 60 + h_fin.minute) - (h_ini.hour * 60 + h_ini.minute)) / 60.0
+                if dur < 0:
+                    dur += 24.0
+
+            horario_label = f"{DIAS_MAP.get(dia, 'Día')} {h_ini_str} - {h_fin_str}"
+            if horario_label not in materias_dict[of_id]["horarios"]:
+                materias_dict[of_id]["horarios"].append(horario_label)
+                materias_dict[of_id]["horas_semanales"] = round(materias_dict[of_id]["horas_semanales"] + dur, 1)
+
+            if h_id not in vistos_horarios:
+                vistos_horarios.add(h_id)
+                total_horas_semana += dur
+                horario_semanal.append({
+                    "id": h_id,
+                    "oferta_id": of_id,
+                    "asignatura_id": asig_id,
+                    "asignatura_codigo": r["asignatura_codigo"],
+                    "asignatura_nombre": r["asignatura_nombre"],
+                    "docente_id": r["docente_id"],
+                    "docente_nombre": doc_completo,
+                    "dia_semana": dia,
+                    "dia_nombre": DIAS_MAP.get(dia, "Otro"),
+                    "hora_inicio": h_ini_str,
+                    "hora_fin": h_fin_str,
+                    "duracion_horas": round(dur, 1),
+                    "turno": r["turno_nombre"] or estudiante.get("turno_nombre") or "Regular",
+                    "grupo": r["grupo_nombre"] or estudiante.get("grupo_nombre") or "A",
+                })
+
+    resumen = {
+        "materias_inscritas": len(materias_dict),
+        "horas_semanales": round(total_horas_semana, 1),
+        "dias_clases": len(dias_con_clases),
+    }
+
+    return {
+        "estudiante": estudiante,
+        "resumen": resumen,
+        "periodos_disponibles": periodos,
+        "periodo_activo_id": active_periodo_id,
+        "horario_semanal": horario_semanal,
+        "materias": list(materias_dict.values()),
+    }
+
+
+@router.get("/mi-horario", response_model=dict)
+def get_mi_horario(
+    periodo_academico_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Consulta el horario académico semanal completo del estudiante autenticado."""
+    user_id = current_user.get("user_id")
+    student_identifier = current_user.get("sub") if current_user.get("role_code") == ROLE_ESTUDIANTE else None
+    return _build_estudiante_horario_dict(db, user_id, periodo_academico_id, student_identifier)
+
+
+@router.get("/horario", response_model=dict)
+def get_estudiante_horario(
+    periodo_academico_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Ruta alternativa para consultar el horario académico del estudiante autenticado."""
+    user_id = current_user.get("user_id")
+    student_identifier = current_user.get("sub") if current_user.get("role_code") == ROLE_ESTUDIANTE else None
+    return _build_estudiante_horario_dict(db, user_id, periodo_academico_id, student_identifier)
+
+
+@router.get("/materias/{oferta_id}/detalle", response_model=dict)
+def get_materia_detalle(
+    oferta_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Consulta el detalle de una asignatura ofertada correspondiente al estudiante."""
+    user_id = current_user.get("user_id")
+    student_identifier = current_user.get("sub") if current_user.get("role_code") == ROLE_ESTUDIANTE else None
+    horario_data = _build_estudiante_horario_dict(db, user_id, student_identifier=student_identifier)
+    materia = next((m for m in horario_data["materias"] if m["oferta_id"] == oferta_id), None)
+    if not materia:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asignatura no encontrada en las inscripciones del estudiante.")
+    return materia
+
+
 @router.get("/{estudiante_id}", response_model=EstudianteRead)
 def get_estudiante(
     estudiante_id: int,
