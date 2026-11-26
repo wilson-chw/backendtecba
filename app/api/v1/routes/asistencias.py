@@ -43,6 +43,7 @@ class ReporteAsistenciaAlumno(BaseModel):
     total_licencias: int
     porcentaje_asistencia: float
     estado_estudiante: str | None = None
+    en_riesgo_abandono: bool = False
 
 
 @router.get("/estados", response_model=list[EstadoAsistenciaRead])
@@ -204,8 +205,12 @@ def reporte_asistencias(
         OFFSET :offset LIMIT :limit
     """), params).mappings().all()
 
-    return PaginatedResponse(
-        items=[
+    items_reporte = []
+    for r in rows:
+        faltas_num = int(r["total_faltas"] or 0)
+        pct_num = float(r["porcentaje_asistencia"] or 0)
+        en_riesgo = bool((faltas_num >= 3 and pct_num < 75.0) or faltas_num >= 4)
+        items_reporte.append(
             ReporteAsistenciaAlumno(
                 estudiante_id=int(r["estudiante_id"]),
                 nombre_completo=r["nombre_completo"] or "",
@@ -215,13 +220,16 @@ def reporte_asistencias(
                 asignatura_nombre=r.get("asignatura_nombre"),
                 total_sesiones=int(r["total_sesiones"] or 0),
                 total_presentes=int(r["total_presentes"] or 0),
-                total_faltas=int(r["total_faltas"] or 0),
+                total_faltas=faltas_num,
                 total_licencias=int(r["total_licencias"] or 0),
-                porcentaje_asistencia=float(r["porcentaje_asistencia"] or 0),
+                porcentaje_asistencia=pct_num,
                 estado_estudiante=r.get("estado_estudiante"),
+                en_riesgo_abandono=en_riesgo,
             )
-            for r in rows
-        ],
+        )
+
+    return PaginatedResponse(
+        items=items_reporte,
         meta=PageMeta(page=page, page_size=page_size, total=total, total_pages=total_pages),
     )
 
