@@ -1,6 +1,6 @@
 from math import ceil
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -285,13 +285,8 @@ class CerrarPeriodoIn(BaseModel):
     reiniciar_estados: bool = True
 
 
-@router.get("/{periodo_id}/resumen-cierre")
-def obtener_resumen_cierre_periodo(
-    periodo_id: int,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
-):
-    """Retorna cuántos estudiantes activos e inscriptos están vinculados a este período."""
+def _obtener_datos_cierre_periodo(db: Session, periodo_id: int) -> dict:
+    """Extrae el consolidado de estudiantes, carreras, turnos, grupos y abandonos vinculados a un período."""
     periodo = db.execute(
         text("SELECT id, codigo, nombre, activo, actual FROM sgetecba.periodos_academicos WHERE id = :id AND eliminado_en IS NULL"),
         {"id": periodo_id},
@@ -299,50 +294,144 @@ def obtener_resumen_cierre_periodo(
     if not periodo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Período no encontrado.")
 
-    filtro_estudiantes = """
-        SELECT DISTINCT estudiante_id FROM (
-            SELECT estudiante_id FROM sgetecba.matriculaciones WHERE periodo_academico_id = :id AND eliminado_en IS NULL
+    estudiantes = db.execute(text("""
+        WITH vinculo AS (
+            SELECT DISTINCT estudiante_id, carrera_id, turno_id, grupo_id FROM sgetecba.matriculaciones WHERE periodo_academico_id = :pid AND eliminado_en IS NULL
             UNION
-            SELECT i.estudiante_id FROM sgetecba.inscripciones i
+            SELECT DISTINCT i.estudiante_id, oa.carrera_id, oa.turno_id, oa.grupo_id 
+            FROM sgetecba.inscripciones i
             JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
-            WHERE oa.periodo_academico_id = :id AND i.eliminado_en IS NULL
-        ) t
-    """
+            WHERE oa.periodo_academico_id = :pid AND i.eliminado_en IS NULL
+        )
+        SELECT DISTINCT ON (e.id)
+            e.id,
+            e.nombre_completo,
+            e.cedula_identidad,
+            e.codigo_estudiante,
+            COALESCE(c.nombre, 'Sin Carrera') as carrera_nombre,
+            COALESCE(t.nombre, 'Sin Turno') as turno_nombre,
+            COALESCE(g.codigo, 'Sin Grupo') as grupo_codigo,
+            COALESCE(ee.codigo, 'ACTIVO') as estado_codigo,
+            COALESCE(ee.nombre, 'Activo') as estado_nombre
+        FROM vinculo v
+        JOIN sgetecba.estudiantes e ON e.id = v.estudiante_id
+        LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(v.carrera_id, e.carrera_id)
+        LEFT JOIN sgetecba.turnos t ON t.id = COALESCE(v.turno_id, e.turno_id)
+        LEFT JOIN sgetecba.grupos g ON g.id = COALESCE(v.grupo_id, e.grupo_id)
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        WHERE e.eliminado_en IS NULL
+        ORDER BY e.id, c.nombre;
+    """), {"pid": periodo_id}).mappings().all()
 
-    id_inscripto = db.execute(
-        text("SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INSCRITO'")
-    ).scalar() or 12
+    estados_count = {}
+    carreras_map = {}
+    turnos_grupos_map = {}
 
-    total_inscriptos = db.execute(
-        text(f"""
-            SELECT count(*) FROM sgetecba.estudiantes
-            WHERE id IN ({filtro_estudiantes})
-              AND estado_estudiante_id = :inscripto_id
-              AND eliminado_en IS NULL
-        """),
-        {"id": periodo_id, "inscripto_id": id_inscripto},
-    ).scalar() or 0
+    for est in estudiantes:
+        est_code = est["estado_codigo"]
+        estados_count[est_code] = estados_count.get(est_code, 0) + 1
 
-    total_otros_estados = db.execute(
-        text(f"""
-            SELECT count(*) FROM sgetecba.estudiantes
-            WHERE id IN ({filtro_estudiantes})
-              AND (estado_estudiante_id != :inscripto_id OR estado_estudiante_id IS NULL)
-              AND eliminado_en IS NULL
-        """),
-        {"id": periodo_id, "inscripto_id": id_inscripto},
-    ).scalar() or 0
+        carr = est["carrera_nombre"]
+        if carr not in carreras_map:
+            carreras_map[carr] = {
+                "carrera_nombre": carr,
+                "total": 0,
+                "inscritos": 0,
+                "abandonos": 0,
+                "congelados": 0,
+                "otros": 0,
+            }
+        carreras_map[carr]["total"] += 1
+        if est_code == "INSCRITO":
+            carreras_map[carr]["inscritos"] += 1
+        elif est_code == "ABANDONO":
+            carreras_map[carr]["abandonos"] += 1
+        elif est_code == "CONGELADO":
+            carreras_map[carr]["congelados"] += 1
+        else:
+            carreras_map[carr]["otros"] += 1
+
+        tg_key = (carr, est["turno_nombre"], est["grupo_codigo"])
+        turnos_grupos_map[tg_key] = turnos_grupos_map.get(tg_key, 0) + 1
+
+    tg_list = []
+    for (carr, turno, grupo), total in sorted(turnos_grupos_map.items()):
+        tg_list.append({
+            "carrera_nombre": carr,
+            "turno_nombre": turno,
+            "grupo_codigo": grupo,
+            "total": total,
+        })
+
+    carreras_list = sorted(list(carreras_map.values()), key=lambda x: x["total"], reverse=True)
+
+    t_ins = estados_count.get("INSCRITO", 0)
+    t_aba = estados_count.get("ABANDONO", 0)
+    t_con = estados_count.get("CONGELADO", 0)
+    t_tot = len(estudiantes)
+    t_otr = t_tot - (t_ins + t_aba + t_con)
 
     return {
-        "periodo_id": periodo["id"],
-        "periodo_codigo": periodo["codigo"],
-        "periodo_nombre": periodo["nombre"],
-        "activo": periodo["activo"],
-        "actual": periodo["actual"],
-        "total_inscriptos": total_inscriptos,
-        "total_otros_estados": total_otros_estados,
-        "total_estudiantes": total_inscriptos + total_otros_estados,
+        "periodo": dict(periodo),
+        "resumen": {
+            "total_estudiantes": t_tot,
+            "total_inscriptos": t_ins,
+            "total_abandonos": t_aba,
+            "total_congelados": t_con,
+            "total_otros": t_otr,
+            "total_otros_estados": t_tot - t_ins,
+        },
+        "carreras": carreras_list,
+        "turnos_grupos": tg_list,
     }
+
+
+@router.get("/{periodo_id}/resumen-cierre")
+def obtener_resumen_cierre_periodo(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+):
+    """Retorna el resumen cuantitativo completo de estudiantes vinculados al ciclo previo a su cierre."""
+    datos = _obtener_datos_cierre_periodo(db, periodo_id)
+    p = datos["periodo"]
+    r = datos["resumen"]
+    return {
+        "periodo_id": p["id"],
+        "periodo_codigo": p["codigo"],
+        "periodo_nombre": p["nombre"],
+        "activo": p["activo"],
+        "actual": p["actual"],
+        "total_inscriptos": r["total_inscriptos"],
+        "total_otros_estados": r["total_otros_estados"],
+        "total_abandonos": r["total_abandonos"],
+        "total_congelados": r["total_congelados"],
+        "total_estudiantes": r["total_estudiantes"],
+        "carreras": datos["carreras"],
+        "turnos_grupos": datos["turnos_grupos"],
+    }
+
+
+@router.get("/{periodo_id}/reporte-cierre-pdf")
+def descargar_reporte_cierre_pdf(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+):
+    """Genera y descarga el informe oficial en PDF del balance y cierre de gestión académica."""
+    from app.services.reporte_cierre_gestion_pdf import generar_reporte_cierre_gestion_pdf
+
+    datos = _obtener_datos_cierre_periodo(db, periodo_id)
+    codigo = datos["periodo"].get("codigo", f"P{periodo_id}").replace(" ", "_")
+    pdf_bytes = generar_reporte_cierre_gestion_pdf(datos)
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"inline; filename=Informe_Cierre_Gestion_{codigo}.pdf"
+        },
+    )
 
 
 @router.post("/{periodo_id}/cerrar")

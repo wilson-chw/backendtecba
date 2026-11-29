@@ -1011,11 +1011,11 @@ def inscribir_matricula(
         text("SELECT id FROM sgetecba.estados_inscripcion WHERE codigo = 'ACTIVA' LIMIT 1")
     ).scalar()
 
-    # Determinar turno y grupo sugerido si existen materias con oferta seleccionada
+    # Determinar turno y grupo prioritario (de payload, o materias con oferta seleccionada, o estudiante)
     ofertas_con_turno = [item["oferta_id"] for item in nuevas_inscripciones if item.get("oferta_id")]
-    turno_sugerido = None
-    grupo_sugerido = None
-    if ofertas_con_turno:
+    turno_sugerido = payload.turno_id
+    grupo_sugerido = payload.grupo_id
+    if not turno_sugerido and ofertas_con_turno:
         tg = db.execute(
             text("""
                 SELECT turno_id, grupo_id, COUNT(*) as c
@@ -1028,10 +1028,33 @@ def inscribir_matricula(
         ).mappings().first()
         if tg:
             turno_sugerido = tg["turno_id"]
-            grupo_sugerido = tg["grupo_id"]
+            if not grupo_sugerido:
+                grupo_sugerido = tg["grupo_id"]
     if not turno_sugerido and estudiante.get("turno_id"):
         turno_sugerido = estudiante["turno_id"]
-        grupo_sugerido = estudiante.get("grupo_id")
+        if not grupo_sugerido:
+            grupo_sugerido = estudiante.get("grupo_id")
+
+    # Actualizar turno_id y grupo_id en la matriculación y en el estudiante
+    if turno_sugerido:
+        db.execute(
+            text("""
+                UPDATE sgetecba.matriculaciones
+                SET turno_id = COALESCE(turno_id, :turno_id),
+                    grupo_id = COALESCE(grupo_id, :grupo_id)
+                WHERE id = :mid
+            """),
+            {"turno_id": turno_sugerido, "grupo_id": grupo_sugerido, "mid": matriculacion_id},
+        )
+        db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET turno_id = COALESCE(turno_id, :turno_id),
+                    grupo_id = COALESCE(grupo_id, :grupo_id)
+                WHERE id = :eid
+            """),
+            {"turno_id": turno_sugerido, "grupo_id": grupo_sugerido, "eid": payload.estudiante_id},
+        )
 
     for item in nuevas_inscripciones:
         materia = item["materia"]
@@ -1040,7 +1063,7 @@ def inscribir_matricula(
         oferta_id = item["oferta_id"]
 
         if not oferta_id:
-            # 1. Intentar vincular con la oferta planificada del mismo turno/grupo sugerido
+            # 1. Intentar vincular con la oferta planificada del mismo turno/grupo sugerido (con o sin docente)
             if turno_sugerido:
                 oferta_id = db.execute(
                     text("""
@@ -1049,7 +1072,6 @@ def inscribir_matricula(
                           AND carrera_id = :carrera_id
                           AND periodo_academico_id = :periodo_id
                           AND turno_id = :turno_id
-                          AND (:grupo_id::int IS NULL OR grupo_id = :grupo_id::int)
                           AND eliminado_en IS NULL
                           AND activo = TRUE
                         ORDER BY (CASE WHEN :grupo_id::int IS NOT NULL AND grupo_id = :grupo_id::int THEN 0 ELSE 1 END), id
@@ -1075,13 +1097,15 @@ def inscribir_matricula(
                           AND oa.periodo_academico_id = :periodo_id
                           AND oa.eliminado_en IS NULL
                           AND oa.activo = TRUE
-                        ORDER BY oa.turno_id NULLS LAST, oa.id
+                        ORDER BY (CASE WHEN :turno_id::int IS NOT NULL AND oa.turno_id = :turno_id::int THEN 0 ELSE 1 END),
+                                 oa.turno_id NULLS LAST, oa.id
                         LIMIT 1
                     """),
                     {
                         "asignatura_id": asignatura_id,
                         "carrera_id": payload.carrera_id,
                         "periodo_id": payload.periodo_academico_id,
+                        "turno_id": turno_sugerido,
                     },
                 ).scalar()
 
@@ -1781,7 +1805,7 @@ def _build_kardex_data(db: Session, matriculacion_id: int) -> dict | None:
             if rango not in item["horas_rango"]:
                 item["horas_rango"].append(rango)
 
-    # Fallback para matrículas antiguas: turno/grupo mayoritario entre las materias o cabecera.
+    # Fallback para matrículas: turno/grupo mayoritario entre las materias, cabecera o estudiante
     turno_counts: dict[str, int] = {}
     grupo_counts: dict[str, int] = {}
     for item in materias_map.values():
@@ -1791,56 +1815,69 @@ def _build_kardex_data(db: Session, matriculacion_id: int) -> dict | None:
             turno_counts[turno] = turno_counts.get(turno, 0) + 1
         if grupo:
             grupo_counts[grupo] = grupo_counts.get(grupo, 0) + 1
+
+    turno_est = db.execute(
+        text("SELECT t.nombre FROM sgetecba.estudiantes e JOIN sgetecba.turnos t ON t.id = e.turno_id WHERE e.id = :eid"),
+        {"eid": header["estudiante_id"]},
+    ).scalar()
+    grupo_est = db.execute(
+        text("SELECT g.nombre FROM sgetecba.estudiantes e JOIN sgetecba.grupos g ON g.id = e.grupo_id WHERE e.id = :eid"),
+        {"eid": header["estudiante_id"]},
+    ).scalar()
+
     turno_final = header.get("turno_nombre") or (
-        max(turno_counts, key=turno_counts.get) if turno_counts else "Por asignar"
+        max(turno_counts, key=turno_counts.get) if turno_counts else turno_est or "Por asignar"
     )
     grupo_final = header.get("grupo_nombre") or (
-        max(grupo_counts, key=grupo_counts.get) if grupo_counts else "Por asignar"
+        max(grupo_counts, key=grupo_counts.get) if grupo_counts else grupo_est or "Por asignar"
     )
 
-    # Si alguna materia quedó sin turno u horario (por estar en oferta base),
-    # resolver automáticamente contra la oferta planificada del período para ese turno.
-    if turno_final and turno_final != "Por asignar":
-        for aid, item in materias_map.items():
-            if not item["turnos"] or not item["horarios"]:
-                fallback_h = db.execute(
-                    text("""
-                        SELECT t.nombre AS turno_nombre, g.nombre AS grupo_nombre,
-                               h.dia_semana, to_char(h.hora_inicio, 'HH24:MI') AS hora_inicio,
-                               to_char(h.hora_fin, 'HH24:MI') AS hora_fin
-                        FROM sgetecba.ofertas_asignaturas oa
-                        JOIN sgetecba.turnos t ON t.id = oa.turno_id
-                        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
-                        LEFT JOIN sgetecba.horario_clases h ON h.oferta_asignatura_id = oa.id AND h.eliminado_en IS NULL AND h.activo = TRUE
-                        WHERE oa.asignatura_id = :aid
-                          AND oa.carrera_id = :cid
-                          AND oa.periodo_academico_id = :pid
-                          AND t.nombre = :turno
-                          AND oa.eliminado_en IS NULL
-                        ORDER BY h.dia_semana NULLS LAST, h.hora_inicio NULLS LAST
-                        LIMIT 1
-                    """),
-                    {
-                        "aid": aid,
-                        "cid": header["carrera_id"],
-                        "pid": header["periodo_academico_id"],
-                        "turno": turno_final,
-                    },
-                ).mappings().first()
-                if fallback_h:
-                    if fallback_h["turno_nombre"] and fallback_h["turno_nombre"] not in item["turnos"]:
-                        item["turnos"].append(fallback_h["turno_nombre"])
-                    if fallback_h["grupo_nombre"] and fallback_h["grupo_nombre"] not in item["grupos"]:
-                        item["grupos"].append(fallback_h["grupo_nombre"])
-                    if fallback_h["hora_inicio"]:
-                        dia = dias[int(fallback_h["dia_semana"])] if fallback_h["dia_semana"] else ""
-                        horario_txt = f"{dia} {fallback_h['hora_inicio']}–{fallback_h['hora_fin']}".strip()
-                        if horario_txt not in item["_horarios_vistos"]:
-                            item["_horarios_vistos"].add(horario_txt)
-                            item["horarios"].append(horario_txt)
-                        rango = f"{fallback_h['hora_inicio']}–{fallback_h['hora_fin']}".strip()
-                        if rango not in item["horas_rango"]:
-                            item["horas_rango"].append(rango)
+    # Si alguna materia quedó sin turno u horario (por estar en oferta base o asignada sin horario docente),
+    # resolver automáticamente contra la oferta planificada del período para ese turno/materia.
+    for aid, item in materias_map.items():
+        if not item["turnos"] or not item["horarios"]:
+            fallback_h = db.execute(
+                text("""
+                    SELECT t.nombre AS turno_nombre, g.nombre AS grupo_nombre,
+                           h.dia_semana, to_char(h.hora_inicio, 'HH24:MI') AS hora_inicio,
+                           to_char(h.hora_fin, 'HH24:MI') AS hora_fin
+                    FROM sgetecba.ofertas_asignaturas oa
+                    JOIN sgetecba.turnos t ON t.id = oa.turno_id
+                    LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+                    JOIN sgetecba.horario_clases h
+                        ON h.oferta_asignatura_id = oa.id
+                       AND h.eliminado_en IS NULL AND h.activo = TRUE
+                    WHERE oa.asignatura_id = :aid
+                      AND oa.carrera_id = :cid
+                      AND oa.periodo_academico_id = :pid
+                      AND oa.eliminado_en IS NULL
+                    ORDER BY (CASE WHEN :turno::text IS NOT NULL AND t.nombre ILIKE :turno THEN 0 ELSE 1 END),
+                             (CASE WHEN :grupo::text IS NOT NULL AND g.nombre ILIKE :grupo THEN 0 ELSE 1 END),
+                             h.dia_semana NULLS LAST, h.hora_inicio NULLS LAST
+                    LIMIT 1
+                """),
+                {
+                    "aid": aid,
+                    "cid": header["carrera_id"],
+                    "pid": header["periodo_academico_id"],
+                    "turno": turno_final if turno_final != "Por asignar" else None,
+                    "grupo": grupo_final if grupo_final != "Por asignar" else None,
+                },
+            ).mappings().first()
+            if fallback_h:
+                if fallback_h["turno_nombre"] and fallback_h["turno_nombre"] not in item["turnos"]:
+                    item["turnos"].append(fallback_h["turno_nombre"])
+                if fallback_h["grupo_nombre"] and fallback_h["grupo_nombre"] not in item["grupos"]:
+                    item["grupos"].append(fallback_h["grupo_nombre"])
+                if fallback_h["hora_inicio"]:
+                    dia = dias[int(fallback_h["dia_semana"])] if fallback_h["dia_semana"] else ""
+                    horario_txt = f"{dia} {fallback_h['hora_inicio']}–{fallback_h['hora_fin']}".strip()
+                    if horario_txt not in item["_horarios_vistos"]:
+                        item["_horarios_vistos"].add(horario_txt)
+                        item["horarios"].append(horario_txt)
+                    rango = f"{fallback_h['hora_inicio']}–{fallback_h['hora_fin']}".strip()
+                    if rango not in item["horas_rango"]:
+                        item["horas_rango"].append(rango)
 
     materias = []
     for item in materias_map.values():

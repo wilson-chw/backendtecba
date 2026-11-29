@@ -271,6 +271,8 @@ class MatriculacionInscribir(BaseModel):
     periodo_academico_id: int
     asignatura_ids: list[int] = Field(min_length=1)
     nivel_academico_id: int | None = None
+    turno_id: int | None = None
+    grupo_id: int | None = None
     fecha_matricula: date | None = None
     observacion: str | None = None
     # Horarios elegidos por materia. Si una materia no tiene horarios, se usa la oferta base.

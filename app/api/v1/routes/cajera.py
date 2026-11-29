@@ -53,6 +53,11 @@ class EstudianteInscriptoRead(BaseModel):
     total_carreras: int
     total_materias: int
     carreras: List[CarreraInscriptaRead]
+    tiene_plan_pago: bool = False
+    plan_pago_id: Optional[int] = None
+    plan_pago_estado: Optional[str] = None
+    plan_pago_saldo: Optional[float] = None
+    plan_pago_total: Optional[float] = None
 
 class RegistrarCobroPayload(BaseModel):
     estudiante_id: int
@@ -521,7 +526,11 @@ def get_estudiantes_inscriptos(
             COALESCE(t.nombre, 'Sin turno') AS turno_nombre,
             COALESCE(g.codigo, 'A') AS grupo_codigo,
             COALESCE(ei.nombre, 'Activa') AS estado_inscripcion,
-            i.fecha_inscripcion
+            i.fecha_inscripcion,
+            ppe.id AS plan_pago_id,
+            ppe.estado AS plan_pago_estado,
+            ppe.saldo AS plan_pago_saldo,
+            ppe.total_plan AS plan_pago_total
         FROM sgetecba.estudiantes e
         JOIN sgetecba.inscripciones i ON i.estudiante_id = e.id
         JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
@@ -533,6 +542,13 @@ def get_estudiantes_inscriptos(
         LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
         LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
         LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        LEFT JOIN LATERAL (
+            SELECT p.id, p.estado, p.saldo, p.total_plan
+            FROM sgetecba.planes_pago_estudiante p
+            WHERE p.estudiante_id = e.id AND p.eliminado_en IS NULL
+            ORDER BY p.id DESC
+            LIMIT 1
+        ) ppe ON TRUE
         WHERE {where_sql}
         ORDER BY e.nombre_completo, c.nombre, asig.nombre
     """)
@@ -556,6 +572,11 @@ def get_estudiantes_inscriptos(
                 "foto_perfil_url": _resolve_fotos(eid)[0],
                 "carrera_asignada_id": r["carrera_asignada_id"],
                 "carrera_asignada_nombre": r["carrera_asignada_nombre"],
+                "tiene_plan_pago": r["plan_pago_id"] is not None,
+                "plan_pago_id": r["plan_pago_id"],
+                "plan_pago_estado": r["plan_pago_estado"],
+                "plan_pago_saldo": float(r["plan_pago_saldo"] or 0) if r["plan_pago_id"] is not None else None,
+                "plan_pago_total": float(r["plan_pago_total"] or 0) if r["plan_pago_id"] is not None else None,
                 "carreras_dict": {},
             }
 
@@ -619,6 +640,11 @@ def get_estudiantes_inscriptos(
                 total_carreras=len(carreras_list),
                 total_materias=total_mat,
                 carreras=carreras_list,
+                tiene_plan_pago=s["tiene_plan_pago"],
+                plan_pago_id=s["plan_pago_id"],
+                plan_pago_estado=s["plan_pago_estado"],
+                plan_pago_saldo=s["plan_pago_saldo"],
+                plan_pago_total=s["plan_pago_total"],
             )
         )
 
@@ -3787,6 +3813,528 @@ def descargar_acta_arqueo_pdf(
             "Content-Disposition": f"inline; filename=Acta_Arqueo_Turno_{turno_id}.pdf"
         }
     )
+
+
+# ============================================================================
+# FINALIZACIÓN Y CIERRE DE GESTIÓN FINANCIERA (ADMIN CAJAS)
+# ============================================================================
+
+CIERRE_GESTION_ROLES = (ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS, "DIRECCION")
+VERIFICAR_DEUDA_ROLES = (ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS, "SECRETARIA", "DIRECCION", "ASISTENTE_ACADEMICO")
+
+class CierreGestionPayload(BaseModel):
+    observacion: Optional[str] = None
+
+
+def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
+    """Calcula las métricas consolidadas en tiempo real para un período académico."""
+    periodo = db.execute(
+        text("SELECT id, nombre, codigo, activo, actual FROM sgetecba.periodos_academicos WHERE id = :id"),
+        {"id": periodo_id}
+    ).mappings().first()
+
+    if not periodo:
+        raise HTTPException(status_code=404, detail="Período académico no encontrado.")
+
+    # 1. Obtener todos los planes del período con detalles de estudiante, carrera, turno y grupo
+    planes_raw = db.execute(
+        text("""
+            SELECT DISTINCT ON (ppe.id)
+                ppe.id as plan_id,
+                ppe.estudiante_id,
+                e.nombre_completo,
+                e.codigo_estudiante,
+                e.cedula_identidad,
+                COALESCE(ee.codigo, 'ACTIVO') as estado_estudiante_codigo,
+                COALESCE(ee.nombre, 'Activo') as estado_estudiante_nombre,
+                COALESCE(c.id, 0) as carrera_id,
+                COALESCE(c.nombre, 'Sin Carrera') as carrera_nombre,
+                COALESCE(t_m.nombre, t_e.nombre, 'Sin Turno') as turno_nombre,
+                COALESCE(g_m.codigo, g_e.codigo, 'Sin Grupo') as grupo_codigo,
+                COALESCE(ppe.total_plan, 0) as total_plan,
+                COALESCE(ppe.total_pagado, 0) as total_pagado,
+                COALESCE(ppe.saldo, 0) as saldo,
+                COALESCE(ppe.estado, 'ACTIVO') as plan_estado
+            FROM sgetecba.planes_pago_estudiante ppe
+            JOIN sgetecba.estudiantes e ON e.id = ppe.estudiante_id
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            LEFT JOIN sgetecba.carreras c ON c.id = ppe.carrera_id
+            LEFT JOIN sgetecba.matriculaciones m ON m.estudiante_id = ppe.estudiante_id AND m.periodo_academico_id = ppe.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t_m ON t_m.id = m.turno_id
+            LEFT JOIN sgetecba.turnos t_e ON t_e.id = e.turno_id
+            LEFT JOIN sgetecba.grupos g_m ON g_m.id = m.grupo_id
+            LEFT JOIN sgetecba.grupos g_e ON g_e.id = e.grupo_id
+            WHERE ppe.periodo_academico_id = :pid
+            ORDER BY ppe.id, m.id DESC
+        """),
+        {"pid": periodo_id}
+    ).mappings().all()
+
+    # 2. Para planes con saldo > 0, contar cuotas vencidas/adeudadas
+    plan_ids_con_saldo = [r["plan_id"] for r in planes_raw if float(r["saldo"] or 0) > 0]
+    cuotas_adeudadas_map = {}
+    if plan_ids_con_saldo:
+        cuotas_res = db.execute(
+            text("""
+                SELECT plan_id, COUNT(*) as cuotas_count
+                FROM sgetecba.plan_pago_items
+                WHERE plan_id = ANY(:pids) AND (estado != 'PAGADO' OR monto_pagado < monto)
+                GROUP BY plan_id
+            """),
+            {"pids": plan_ids_con_saldo}
+        ).mappings().all()
+        for cr in cuotas_res:
+            cuotas_adeudadas_map[cr["plan_id"]] = int(cr["cuotas_count"])
+
+    total_ingresos = 0.0
+    total_proyectado = 0.0
+    total_deuda = 0.0
+
+    concluidos_count = 0
+    con_deuda_count = 0
+    abandono_count = 0
+    congelados_count = 0
+
+    deudores_list = []
+    carreras_map = {}
+    turnos_map = {}
+    grupos_map = {}
+
+    for row in planes_raw:
+        m_plan = float(row["total_plan"] or 0)
+        m_pagado = float(row["total_pagado"] or 0)
+        m_saldo = float(row["saldo"] or 0)
+
+        total_ingresos += m_pagado
+        total_proyectado += m_plan
+        total_deuda += m_saldo
+
+        estado_est = str(row["estado_estudiante_codigo"] or "").upper()
+        plan_est = str(row["plan_estado"] or "").upper()
+
+        es_concluido = (m_saldo <= 0.01) or (plan_est == "COMPLETADO") or (plan_est == "PAGADO")
+        es_abandono = estado_est == "ABANDONO" or "ABANDON" in estado_est
+        es_congelado = estado_est == "CONGELADO" or "CONGEL" in estado_est
+
+        if es_concluido:
+            concluidos_count += 1
+        elif es_abandono:
+            abandono_count += 1
+        elif es_congelado:
+            congelados_count += 1
+        else:
+            con_deuda_count += 1
+            cuotas_count = cuotas_adeudadas_map.get(row["plan_id"], 1)
+            deudores_list.append({
+                "plan_id": row["plan_id"],
+                "estudiante_id": row["estudiante_id"],
+                "nombre_completo": row["nombre_completo"],
+                "codigo_estudiante": row["codigo_estudiante"] or "—",
+                "cedula_identidad": row["cedula_identidad"] or "—",
+                "carrera_id": row["carrera_id"],
+                "carrera_nombre": row["carrera_nombre"],
+                "turno_nombre": row["turno_nombre"],
+                "grupo_codigo": row["grupo_codigo"],
+                "total_plan": m_plan,
+                "total_pagado": m_pagado,
+                "saldo": m_saldo,
+                "cuotas_adeudadas": cuotas_count,
+                "estado_academico": row["estado_estudiante_nombre"],
+            })
+
+        # Agrupación por Carrera
+        c_id = row["carrera_id"]
+        c_nombre = row["carrera_nombre"]
+        if c_id not in carreras_map:
+            carreras_map[c_id] = {
+                "carrera_id": c_id,
+                "carrera_nombre": c_nombre,
+                "total_estudiantes": 0,
+                "total_recaudado": 0.0,
+                "total_proyectado": 0.0,
+                "total_deuda": 0.0,
+                "al_dia_count": 0,
+                "deudores_count": 0,
+                "porcentaje_cobranza": 0.0,
+            }
+        carreras_map[c_id]["total_estudiantes"] += 1
+        carreras_map[c_id]["total_recaudado"] += m_pagado
+        carreras_map[c_id]["total_proyectado"] += m_plan
+        carreras_map[c_id]["total_deuda"] += m_saldo
+        if es_concluido:
+            carreras_map[c_id]["al_dia_count"] += 1
+        elif not es_abandono and not es_congelado:
+            carreras_map[c_id]["deudores_count"] += 1
+
+        # Agrupación por Turno
+        t_nombre = row["turno_nombre"] or "Sin Turno"
+        if t_nombre not in turnos_map:
+            turnos_map[t_nombre] = {
+                "turno_nombre": t_nombre,
+                "total_estudiantes": 0,
+                "total_recaudado": 0.0,
+                "total_proyectado": 0.0,
+                "total_deuda": 0.0,
+                "porcentaje_cobranza": 0.0,
+            }
+        turnos_map[t_nombre]["total_estudiantes"] += 1
+        turnos_map[t_nombre]["total_recaudado"] += m_pagado
+        turnos_map[t_nombre]["total_proyectado"] += m_plan
+        turnos_map[t_nombre]["total_deuda"] += m_saldo
+
+        # Agrupación por Grupo
+        g_codigo = row["grupo_codigo"] or "Sin Grupo"
+        if g_codigo not in grupos_map:
+            grupos_map[g_codigo] = {
+                "grupo_codigo": g_codigo,
+                "total_estudiantes": 0,
+                "total_recaudado": 0.0,
+                "total_deuda": 0.0,
+            }
+        grupos_map[g_codigo]["total_estudiantes"] += 1
+        grupos_map[g_codigo]["total_recaudado"] += m_pagado
+        grupos_map[g_codigo]["total_deuda"] += m_saldo
+
+    # Formatear y calcular porcentajes
+    for c in carreras_map.values():
+        c["total_recaudado"] = round(c["total_recaudado"], 2)
+        c["total_proyectado"] = round(c["total_proyectado"], 2)
+        c["total_deuda"] = round(c["total_deuda"], 2)
+        c["porcentaje_cobranza"] = round((c["total_recaudado"] / c["total_proyectado"] * 100), 2) if c["total_proyectado"] > 0 else 0.0
+
+    resumen_carreras = sorted(carreras_map.values(), key=lambda x: x["total_recaudado"], reverse=True)
+
+    for t in turnos_map.values():
+        t["total_recaudado"] = round(t["total_recaudado"], 2)
+        t["total_proyectado"] = round(t["total_proyectado"], 2)
+        t["total_deuda"] = round(t["total_deuda"], 2)
+        t["porcentaje_cobranza"] = round((t["total_recaudado"] / t["total_proyectado"] * 100), 2) if t["total_proyectado"] > 0 else 0.0
+
+    resumen_turnos = sorted(turnos_map.values(), key=lambda x: x["total_recaudado"], reverse=True)
+
+    for g in grupos_map.values():
+        g["total_recaudado"] = round(g["total_recaudado"], 2)
+        g["total_deuda"] = round(g["total_deuda"], 2)
+
+    resumen_grupos = sorted(grupos_map.values(), key=lambda x: x["total_recaudado"], reverse=True)
+
+    carrera_mayor = resumen_carreras[0]["carrera_nombre"] if resumen_carreras else "Ninguna"
+    carrera_menor = resumen_carreras[-1]["carrera_nombre"] if resumen_carreras else "Ninguna"
+
+    pct_cobranza_global = round((total_ingresos / total_proyectado * 100), 2) if total_proyectado > 0 else 0.0
+
+    # Sort deudores by saldo DESC
+    deudores_list = sorted(deudores_list, key=lambda x: x["saldo"], reverse=True)
+
+    academico_cerrado = not (bool(periodo["activo"]) and bool(periodo["actual"]))
+
+    return {
+        "periodo": {
+            "id": periodo["id"],
+            "nombre": periodo["nombre"],
+            "codigo": periodo["codigo"],
+            "activo": periodo["activo"],
+            "actual": periodo["actual"],
+            "academico_cerrado": academico_cerrado,
+        },
+        "resumen_general": {
+            "total_ingresos_recaudados": round(total_ingresos, 2),
+            "total_proyectado": round(total_proyectado, 2),
+            "total_deuda_pendiente": round(total_deuda, 2),
+            "porcentaje_cobranza": pct_cobranza_global,
+            "total_estudiantes_evaluados": len(planes_raw),
+            "total_estudiantes_concluidos": concluidos_count,
+            "total_estudiantes_con_deuda": con_deuda_count,
+            "total_estudiantes_abandono": abandono_count,
+            "total_estudiantes_congelados": congelados_count,
+            "carrera_mayor_ingreso": carrera_mayor,
+            "carrera_menor_ingreso": carrera_menor,
+        },
+        "resumen_carreras": resumen_carreras,
+        "resumen_turnos": resumen_turnos,
+        "resumen_grupos": resumen_grupos,
+        "deudores_snapshot": deudores_list,
+    }
+
+
+@router.get("/cierres-gestion/periodos")
+def listar_periodos_para_cierre(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
+) -> list[dict]:
+    """Lista todos los períodos académicos indicando si están cerrados por académico y si tienen cierre de caja."""
+    periodos = db.execute(
+        text("""
+            SELECT p.id, p.nombre, p.codigo, p.activo, p.actual, p.fecha_inicio, p.fecha_fin,
+                   c.id as cierre_id, c.fecha_cierre, c.cerrado_por_id,
+                   u.nombre_completo as cerrado_por_nombre,
+                   c.total_ingresos_recaudados, c.porcentaje_cobranza
+            FROM sgetecba.periodos_academicos p
+            LEFT JOIN sgetecba.cierres_gestion_caja c ON c.periodo_academico_id = p.id
+            LEFT JOIN sgetecba.usuarios u ON u.id = c.cerrado_por_id
+            WHERE p.eliminado_en IS NULL
+            ORDER BY p.id DESC
+        """)
+    ).mappings().all()
+
+    resultado = []
+    for p in periodos:
+        # Un período se considera académicamente concluido si ya no es 'actual' o está inactivo
+        academico_cerrado = not (bool(p["activo"]) and bool(p["actual"]))
+        tiene_cierre_caja = p["cierre_id"] is not None
+        requiere_cierre_caja = academico_cerrado and not tiene_cierre_caja
+
+        cierre_financiero = None
+        if tiene_cierre_caja:
+            cierre_financiero = {
+                "id": p["cierre_id"],
+                "fecha_cierre": p["fecha_cierre"].isoformat() if p["fecha_cierre"] else None,
+                "cerrado_por_id": p["cerrado_por_id"],
+                "cerrado_por_nombre": p["cerrado_por_nombre"] or "Admin Cajas",
+                "total_ingresos_recaudados": float(p["total_ingresos_recaudados"] or 0),
+                "porcentaje_cobranza": float(p["porcentaje_cobranza"] or 0),
+            }
+
+        resultado.append({
+            "periodo_id": p["id"],
+            "nombre": p["nombre"],
+            "codigo": p["codigo"],
+            "activo": bool(p["activo"]),
+            "actual": bool(p["actual"]),
+            "academico_cerrado": academico_cerrado,
+            "cierre_financiero": cierre_financiero,
+            "requiere_cierre_caja": requiere_cierre_caja,
+        })
+
+    return resultado
+
+
+@router.get("/cierres-gestion/{periodo_id}/reporte")
+def obtener_reporte_cierre_gestion(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
+) -> dict:
+    """Obtiene el reporte consolidado de cierre de gestión: si ya se cerró retorna el snapshot fijo, sino el cálculo en vivo."""
+    cierre_guardado = db.execute(
+        text("""
+            SELECT c.*, u.nombre_completo as cerrado_por_nombre
+            FROM sgetecba.cierres_gestion_caja c
+            LEFT JOIN sgetecba.usuarios u ON u.id = c.cerrado_por_id
+            WHERE c.periodo_academico_id = :pid
+        """),
+        {"pid": periodo_id}
+    ).mappings().first()
+
+    if cierre_guardado:
+        periodo = db.execute(
+            text("SELECT id, nombre, codigo, activo, actual FROM sgetecba.periodos_academicos WHERE id = :id"),
+            {"id": periodo_id}
+        ).mappings().first()
+
+        academico_cerrado = not (bool(periodo["activo"]) and bool(periodo["actual"])) if periodo else True
+
+        return {
+            "periodo": {
+                "id": periodo["id"] if periodo else periodo_id,
+                "nombre": periodo["nombre"] if periodo else f"Gestión {periodo_id}",
+                "codigo": periodo["codigo"] if periodo else f"G-{periodo_id}",
+                "activo": periodo["activo"] if periodo else False,
+                "actual": periodo["actual"] if periodo else False,
+                "academico_cerrado": academico_cerrado,
+            },
+            "es_historico_fijo": True,
+            "cierre_info": {
+                "id": cierre_guardado["id"],
+                "fecha_cierre": cierre_guardado["fecha_cierre"].isoformat() if cierre_guardado["fecha_cierre"] else None,
+                "cerrado_por_id": cierre_guardado["cerrado_por_id"],
+                "cerrado_por_nombre": cierre_guardado["cerrado_por_nombre"] or "Admin Cajas",
+                "observacion": cierre_guardado["observacion"],
+            },
+            "resumen_general": {
+                "total_ingresos_recaudados": float(cierre_guardado["total_ingresos_recaudados"] or 0),
+                "total_proyectado": float(cierre_guardado["total_proyectado"] or 0),
+                "total_deuda_pendiente": float(cierre_guardado["total_deuda_pendiente"] or 0),
+                "porcentaje_cobranza": float(cierre_guardado["porcentaje_cobranza"] or 0),
+                "total_estudiantes_concluidos": int(cierre_guardado["total_estudiantes_concluidos"] or 0),
+                "total_estudiantes_con_deuda": int(cierre_guardado["total_estudiantes_con_deuda"] or 0),
+                "total_estudiantes_abandono": int(cierre_guardado["total_estudiantes_abandono"] or 0),
+                "total_estudiantes_congelados": int(cierre_guardado["total_estudiantes_congelados"] or 0),
+                "carrera_mayor_ingreso": cierre_guardado["carrera_mayor_ingreso"] or "Ninguna",
+                "carrera_menor_ingreso": cierre_guardado["carrera_menor_ingreso"] or "Ninguna",
+            },
+            "resumen_carreras": cierre_guardado["resumen_carreras"] or [],
+            "resumen_turnos": cierre_guardado["resumen_turnos"] or [],
+            "resumen_grupos": cierre_guardado["resumen_grupos"] or [],
+            "deudores_snapshot": cierre_guardado["deudores_snapshot"] or [],
+        }
+
+    # Si aún no se cerró, calculamos la vista previa en tiempo real
+    resumen_calculado = _calcular_resumen_gestion_periodo(db, periodo_id)
+    resumen_calculado["es_historico_fijo"] = False
+    resumen_calculado["cierre_info"] = None
+    return resumen_calculado
+
+
+@router.post("/cierres-gestion/{periodo_id}/cerrar")
+def ejecutar_cierre_gestion(
+    periodo_id: int,
+    payload: CierreGestionPayload = CierreGestionPayload(),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
+) -> dict:
+    """Ejecuta el cierre definitivo de gestión de pagos de un período académico. Acción irreversible."""
+    # Verificar si ya existe cierre
+    existe = db.execute(
+        text("SELECT id FROM sgetecba.cierres_gestion_caja WHERE periodo_academico_id = :pid"),
+        {"pid": periodo_id}
+    ).scalar()
+    if existe:
+        raise HTTPException(
+            status_code=400,
+            detail="La gestión ya ha sido finalizada y cerrada previamente. El cierre financiero es permanente e irreversible."
+        )
+
+    # Calcular snapshot
+    resumen = _calcular_resumen_gestion_periodo(db, periodo_id)
+    rg = resumen["resumen_general"]
+    user_id = current_user.get("user_id")
+
+    cierre_id = db.execute(
+        text("""
+            INSERT INTO sgetecba.cierres_gestion_caja (
+                periodo_academico_id, fecha_cierre, cerrado_por_id,
+                total_ingresos_recaudados, total_proyectado, total_deuda_pendiente,
+                porcentaje_cobranza, total_estudiantes_concluidos, total_estudiantes_con_deuda,
+                total_estudiantes_abandono, total_estudiantes_congelados,
+                carrera_mayor_ingreso, carrera_menor_ingreso,
+                resumen_carreras, resumen_turnos, resumen_grupos, deudores_snapshot,
+                observacion, creado_en, actualizado_en
+            ) VALUES (
+                :pid, NOW(), :uid,
+                :ingresos, :proyectado, :deuda,
+                :pct, :concluidos, :con_deuda,
+                :abandono, :congelados,
+                :c_mayor, :c_menor,
+                CAST(:r_carreras AS jsonb), CAST(:r_turnos AS jsonb), CAST(:r_grupos AS jsonb), CAST(:deudores AS jsonb),
+                :obs, NOW(), NOW()
+            ) RETURNING id
+        """),
+        {
+            "pid": periodo_id,
+            "uid": user_id,
+            "ingresos": rg["total_ingresos_recaudados"],
+            "proyectado": rg["total_proyectado"],
+            "deuda": rg["total_deuda_pendiente"],
+            "pct": rg["porcentaje_cobranza"],
+            "concluidos": rg["total_estudiantes_concluidos"],
+            "con_deuda": rg["total_estudiantes_con_deuda"],
+            "abandono": rg["total_estudiantes_abandono"],
+            "congelados": rg["total_estudiantes_congelados"],
+            "c_mayor": rg["carrera_mayor_ingreso"],
+            "c_menor": rg["carrera_menor_ingreso"],
+            "r_carreras": json.dumps(resumen["resumen_carreras"], ensure_ascii=False),
+            "r_turnos": json.dumps(resumen["resumen_turnos"], ensure_ascii=False),
+            "r_grupos": json.dumps(resumen["resumen_grupos"], ensure_ascii=False),
+            "deudores": json.dumps(resumen["deudores_snapshot"], ensure_ascii=False),
+            "obs": payload.observacion,
+        }
+    ).scalar()
+
+    db.commit()
+
+    # Emitir evento realtime
+    try:
+        from app.realtime.service import emit_entity_event
+        emit_entity_event(
+            entity="cierre_gestion",
+            action="cerrar",
+            record_id=periodo_id,
+            user_id=user_id,
+            module="cajera",
+            payload={
+                "periodo_id": periodo_id,
+                "nombre": resumen["periodo"]["nombre"],
+                "total_recaudado": rg["total_ingresos_recaudados"],
+                "total_deuda": rg["total_deuda_pendiente"],
+            },
+            allowed_role_codes=[ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS, "DIRECCION", "ASISTENTE_ACADEMICO"],
+        )
+    except Exception:
+        pass
+
+    return obtener_reporte_cierre_gestion(periodo_id, db, current_user)
+
+
+@router.get("/estudiantes/{estudiante_id}/verificar-deuda")
+def verificar_deuda_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*VERIFICAR_DEUDA_ROLES)),
+) -> dict:
+    """Verifica si el estudiante tiene deudas pendientes en períodos anteriores o actuales."""
+    deudas_raw = db.execute(
+        text("""
+            SELECT ppe.id as plan_id,
+                   ppe.periodo_academico_id as periodo_id,
+                   p.nombre as periodo_nombre,
+                   p.codigo as periodo_codigo,
+                   p.activo as periodo_activo,
+                   p.actual as periodo_actual,
+                   COALESCE(c.nombre, 'Sin Carrera') as carrera_nombre,
+                   COALESCE(ppe.total_plan, 0) as total_plan,
+                   COALESCE(ppe.total_pagado, 0) as total_pagado,
+                   COALESCE(ppe.saldo, 0) as saldo,
+                   COALESCE(ppe.estado, 'ACTIVO') as plan_estado,
+                   COUNT(ppi.id) FILTER (WHERE ppi.estado != 'PAGADO' OR ppi.monto_pagado < ppi.monto) as cuotas_adeudadas
+            FROM sgetecba.planes_pago_estudiante ppe
+            JOIN sgetecba.periodos_academicos p ON p.id = ppe.periodo_academico_id
+            LEFT JOIN sgetecba.carreras c ON c.id = ppe.carrera_id
+            LEFT JOIN sgetecba.plan_pago_items ppi ON ppi.plan_id = ppe.id
+            WHERE ppe.estudiante_id = :eid
+              AND COALESCE(ppe.saldo, 0) > 0.01
+            GROUP BY ppe.id, p.id, p.nombre, p.codigo, p.activo, p.actual, c.nombre, ppe.total_plan, ppe.total_pagado, ppe.saldo, ppe.estado
+            ORDER BY p.id DESC
+        """),
+        {"eid": estudiante_id}
+    ).mappings().all()
+
+    detalles = []
+    total_deuda = 0.0
+    total_deuda_anterior = 0.0
+    tiene_deuda_anterior = False
+
+    for d in deudas_raw:
+        saldo_num = round(float(d["saldo"] or 0), 2)
+        total_deuda += saldo_num
+        es_anterior = not bool(d["periodo_actual"])
+        if es_anterior:
+            tiene_deuda_anterior = True
+            total_deuda_anterior += saldo_num
+
+        detalles.append({
+            "plan_id": d["plan_id"],
+            "periodo_id": d["periodo_id"],
+            "periodo_nombre": d["periodo_nombre"],
+            "periodo_codigo": d["periodo_codigo"],
+            "periodo_actual": bool(d["periodo_actual"]),
+            "carrera_nombre": d["carrera_nombre"],
+            "total_plan": float(d["total_plan"] or 0),
+            "total_pagado": float(d["total_pagado"] or 0),
+            "saldo": saldo_num,
+            "cuotas_adeudadas": int(d["cuotas_adeudadas"] or 0),
+            "plan_estado": d["plan_estado"],
+        })
+
+    return {
+        "estudiante_id": estudiante_id,
+        "tiene_deuda": len(detalles) > 0,
+        "total_deuda": round(total_deuda, 2),
+        "tiene_deuda_anterior": tiene_deuda_anterior,
+        "total_deuda_anterior": round(total_deuda_anterior, 2),
+        "detalles": detalles,
+    }
+
 
 
 
