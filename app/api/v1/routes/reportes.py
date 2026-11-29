@@ -594,6 +594,241 @@ def reporte_facultad(
 
 
 # ---------------------------------------------------------------------------
+# REPORTE — Asistencias Institucional en PDF
+# ---------------------------------------------------------------------------
+@router.get("/asistencias/pdf", summary="Exportar reporte institucional de asistencias en PDF")
+def reporte_asistencias_pdf(
+    periodo_id: int | None = Query(default=None),
+    carrera_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> Response:
+    """Genera un PDF institucional consolidado con resumen de asistencia y alumnos en riesgo."""
+    params: dict = {}
+    filtro_periodo = ""
+    filtro_carrera = ""
+
+    periodo_txt = "Todos los períodos"
+    carrera_txt = "Todas las carreras"
+
+    if periodo_id:
+        filtro_periodo = "AND oa.periodo_academico_id = :periodo_id"
+        params["periodo_id"] = periodo_id
+        p_row = db.execute(text("SELECT nombre FROM sgetecba.periodos_academicos WHERE id = :pid"), {"pid": periodo_id}).fetchone()
+        if p_row:
+            periodo_txt = p_row[0]
+
+    if carrera_id:
+        filtro_carrera = "AND oa.carrera_id = :carrera_id"
+        params["carrera_id"] = carrera_id
+        c_row = db.execute(text("SELECT nombre FROM sgetecba.carreras WHERE id = :cid"), {"cid": carrera_id}).fetchone()
+        if c_row:
+            carrera_txt = c_row[0]
+
+    # Ofertas / Materias
+    ofertas = db.execute(
+        text(f"""
+            SELECT
+                oa.id AS oferta_id,
+                a.nombre AS asignatura,
+                a.codigo AS asignatura_codigo,
+                c.nombre AS carrera,
+                pa.nombre AS periodo,
+                COUNT(DISTINCT i.id) AS total_inscriptos,
+                COUNT(DISTINCT sa.id) AS total_sesiones,
+                COUNT(da.id) AS total_registros,
+                SUM(CASE WHEN ea.cuenta_como_falta THEN 1 ELSE 0 END) AS total_faltas
+            FROM sgetecba.ofertas_asignaturas oa
+            JOIN sgetecba.asignaturas a           ON a.id = oa.asignatura_id
+            JOIN sgetecba.carreras c              ON c.id = oa.carrera_id
+            JOIN sgetecba.periodos_academicos pa  ON pa.id = oa.periodo_academico_id
+            LEFT JOIN sgetecba.inscripciones i
+                ON i.oferta_asignatura_id = oa.id AND i.eliminado_en IS NULL
+            LEFT JOIN sgetecba.sesiones_asistencia sa
+                ON sa.oferta_asignatura_id = oa.id
+                AND sa.estado_sesion != 'CANCELADA'
+                AND sa.eliminado_en IS NULL
+            LEFT JOIN sgetecba.detalle_asistencia da
+                ON da.sesion_asistencia_id = sa.id AND da.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_asistencia ea
+                ON ea.id = da.estado_asistencia_id
+            WHERE oa.eliminado_en IS NULL AND oa.activo = true
+            {filtro_periodo}
+            {filtro_carrera}
+            GROUP BY oa.id, a.nombre, a.codigo, c.nombre, pa.nombre
+            ORDER BY c.nombre ASC, a.nombre ASC
+        """),
+        params,
+    ).fetchall()
+
+    # Alumnos en riesgo (> 30% faltas)
+    alumnos_riesgo = db.execute(
+        text(f"""
+            SELECT
+                e.nombre_completo,
+                e.cedula_identidad,
+                a.nombre AS asignatura,
+                c.nombre AS carrera,
+                pa.nombre AS periodo,
+                COUNT(da.id) AS total_sesiones,
+                SUM(CASE WHEN ea.cuenta_como_falta THEN 1 ELSE 0 END) AS total_faltas,
+                ROUND(
+                    SUM(CASE WHEN ea.cuenta_como_falta THEN 1 ELSE 0 END)::numeric
+                    / NULLIF(COUNT(da.id), 0) * 100, 1
+                ) AS pct_faltas
+            FROM sgetecba.inscripciones i
+            JOIN sgetecba.estudiantes e          ON e.id = i.estudiante_id
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+            JOIN sgetecba.asignaturas a           ON a.id = oa.asignatura_id
+            JOIN sgetecba.carreras c              ON c.id = oa.carrera_id
+            JOIN sgetecba.periodos_academicos pa  ON pa.id = oa.periodo_academico_id
+            LEFT JOIN sgetecba.sesiones_asistencia sa
+                ON sa.oferta_asignatura_id = oa.id
+                AND sa.estado_sesion != 'CANCELADA'
+                AND sa.eliminado_en IS NULL
+            LEFT JOIN sgetecba.detalle_asistencia da
+                ON da.sesion_asistencia_id = sa.id
+                AND da.estudiante_id = i.estudiante_id
+                AND da.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+            WHERE i.eliminado_en IS NULL
+              AND oa.eliminado_en IS NULL
+            {filtro_periodo}
+            {filtro_carrera}
+            GROUP BY e.id, e.nombre_completo, e.cedula_identidad, a.nombre, c.nombre, pa.nombre
+            HAVING COUNT(da.id) > 0
+               AND (SUM(CASE WHEN ea.cuenta_como_falta THEN 1 ELSE 0 END)::float
+                    / NULLIF(COUNT(da.id), 0) * 100) > :umbral
+            ORDER BY pct_faltas DESC
+            LIMIT 200
+        """),
+        {**params, "umbral": UMBRAL_OBSERVACION},
+    ).fetchall()
+
+    styles = getSampleStyleSheet()
+    style_sec = ParagraphStyle(
+        "SecTitle",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=11,
+        textColor=_AZUL_INSTITUCIONAL,
+        spaceBefore=10,
+        spaceAfter=5,
+    )
+    style_footer = ParagraphStyle(
+        "Footer",
+        parent=styles["Normal"],
+        fontSize=8,
+        textColor=rl_colors.HexColor("#94a3b8"),
+    )
+
+    PW = landscape(A4)[0] - 3 * cm
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        leftMargin=1.5 * cm,
+        rightMargin=1.5 * cm,
+        topMargin=1.5 * cm,
+        bottomMargin=1.5 * cm,
+    )
+
+    story = []
+    story += encabezado_institucional(PW, "Reporte Institucional de Asistencias")
+    story += caja_resumen([
+        ("Carrera", carrera_txt),
+        ("Período Académico", periodo_txt),
+        ("Total Materias", str(len(ofertas))),
+        ("Alumnos en Riesgo (>30% faltas)", str(len(alumnos_riesgo))),
+    ], PW)
+
+    # 1. Alumnos en Riesgo
+    story.append(Paragraph("1. Estudiantes en Riesgo por Inasistencia Crítica (> 30% Faltas)", style_sec))
+    if alumnos_riesgo:
+        data_riesgo = [["Estudiante", "C.I.", "Asignatura", "Carrera", "Período", "Sesiones", "Faltas", "% Faltas"]]
+        for al in alumnos_riesgo:
+            data_riesgo.append([
+                al.nombre_completo or "—",
+                al.cedula_identidad or "—",
+                al.asignatura or "—",
+                al.carrera or "—",
+                al.periodo or "—",
+                str(al.total_sesiones or 0),
+                str(al.total_faltas or 0),
+                f"{float(al.pct_faltas or 0):.1f}%",
+            ])
+        col_w_r = [5.5*cm, 2.5*cm, 5.0*cm, 4.5*cm, 3.5*cm, 1.8*cm, 1.8*cm, 2.1*cm]
+        t_riesgo = Table(data_riesgo, colWidths=col_w_r, repeatRows=1)
+        t_riesgo.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#dc2626")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.white, rl_colors.HexColor("#fef2f2")]),
+            ("GRID", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#fecaca")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("ALIGN", (5, 0), (-1, -1), "CENTER"),
+        ]))
+        story.append(t_riesgo)
+    else:
+        story.append(Paragraph("No se registraron estudiantes en estado de alerta o inasistencia crítica para los filtros seleccionados.", styles["Normal"]))
+
+    story.append(Spacer(1, 0.4 * cm))
+
+    # 2. Resumen por Materia
+    story.append(Paragraph("2. Resumen de Asistencia por Materia Ofertada", style_sec))
+    if ofertas:
+        data_materias = [["Código", "Asignatura", "Carrera", "Período", "Inscritos", "Sesiones", "Reg. Asist.", "% Inasistencia"]]
+        for o in ofertas:
+            t_reg = o.total_registros or 0
+            t_fal = o.total_faltas or 0
+            pct_fal = (t_fal / t_reg * 100) if t_reg > 0 else 0.0
+            data_materias.append([
+                o.asignatura_codigo or "—",
+                o.asignatura or "—",
+                o.carrera or "—",
+                o.periodo or "—",
+                str(o.total_inscriptos or 0),
+                str(o.total_sesiones or 0),
+                str(t_reg),
+                f"{pct_fal:.1f}%",
+            ])
+        col_w_m = [2.2*cm, 5.8*cm, 5.2*cm, 4.0*cm, 2.2*cm, 2.2*cm, 2.5*cm, 2.6*cm]
+        t_mat = Table(data_materias, colWidths=col_w_m, repeatRows=1)
+        t_mat.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), _NARANJA),
+            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.white, rl_colors.HexColor("#fff7f0")]),
+            ("GRID", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#fed7aa")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("ALIGN", (4, 0), (-1, -1), "CENTER"),
+        ]))
+        story.append(t_mat)
+
+    story.append(Spacer(1, 0.4 * cm))
+    story.append(Paragraph(
+        f"Generado el {date.today().strftime('%d/%m/%Y')} — SGETECBA · Sistema de Gestión Estudiantil TECBA",
+        style_footer,
+    ))
+
+    doc.build(story)
+    buffer.seek(0)
+    return Response(
+        content=buffer.read(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=reporte_asistencias_institucional.pdf"},
+    )
+
+
+# ---------------------------------------------------------------------------
 # REPORTE 4 — Materia específica (oferta)
 # ---------------------------------------------------------------------------
 @router.get("/oferta/{oferta_id}", summary="Reporte de asistencia de una materia específica")
@@ -1207,3 +1442,946 @@ def gerencial_modalidades(
         ORDER BY ma.nombre
     """)).mappings().all()
     return [dict(r) for r in rows]
+
+
+# ===========================================================================
+# DASHBOARD ACADÉMICO — ENDPOINTS & SERVICIOS
+# ===========================================================================
+
+def _parse_dashboard_filters(
+    modalidad_id: int | None,
+    periodo_id: int | None,
+    carrera_id: int | None = None,
+    search: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Construye las cláusulas WHERE y parámetros seguros para el Dashboard Académico."""
+    clauses = ["m.eliminado_en IS NULL", "m.activo = true"]
+    params: dict[str, Any] = {}
+
+    if periodo_id and periodo_id > 0:
+        clauses.append("m.periodo_academico_id = :periodo_id")
+        params["periodo_id"] = periodo_id
+    elif modalidad_id and modalidad_id > 0:
+        clauses.append("pa.modalidad_academica_id = :modalidad_id")
+        params["modalidad_id"] = modalidad_id
+
+    if carrera_id and carrera_id > 0:
+        clauses.append("m.carrera_id = :carrera_id")
+        params["carrera_id"] = carrera_id
+
+    if search and search.strip():
+        clauses.append("""(
+            LOWER(e.nombre_completo) LIKE LOWER(:search_term)
+            OR LOWER(COALESCE(e.codigo_estudiante, '')) LIKE LOWER(:search_term)
+            OR LOWER(COALESCE(e.cedula_identidad, '')) LIKE LOWER(:search_term)
+        )""")
+        params["search_term"] = f"%{search.strip()}%"
+
+    where_sql = " AND ".join(clauses)
+    return where_sql, params
+
+
+@router.get("/dashboard-academico/filtros", summary="Catálogos de filtros para el Dashboard Académico")
+def dashboard_academico_filtros(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> dict[str, Any]:
+    """Retorna las modalidades académicas, períodos y carreras disponibles."""
+    modalidades = db.execute(text("""
+        SELECT id, codigo, nombre
+        FROM sgetecba.modalidades_academicas
+        WHERE activo = true
+        ORDER BY id ASC
+    """)).mappings().all()
+
+    periodos = db.execute(text("""
+        SELECT pa.id, pa.codigo, pa.nombre, pa.modalidad_academica_id, pa.actual,
+               ma.nombre AS modalidad_nombre
+        FROM sgetecba.periodos_academicos pa
+        LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = pa.modalidad_academica_id
+        WHERE pa.activo = true AND pa.eliminado_en IS NULL
+        ORDER BY pa.fecha_inicio DESC NULLS LAST, pa.id DESC
+    """)).mappings().all()
+
+    carreras = db.execute(text("""
+        SELECT id, codigo, nombre
+        FROM sgetecba.carreras
+        WHERE activo = true AND eliminado_en IS NULL
+        ORDER BY nombre ASC
+    """)).mappings().all()
+
+    return {
+        "modalidades": [dict(m) for m in modalidades],
+        "periodos": [dict(p) for p in periodos],
+        "carreras": [dict(c) for c in carreras],
+    }
+
+
+@router.get("/dashboard-academico/resumen", summary="KPIs y datos de gráficos del Dashboard Académico")
+def dashboard_academico_resumen(
+    modalidad_id: int | None = Query(default=None),
+    periodo_id: int | None = Query(default=None),
+    carrera_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> dict[str, Any]:
+    """Calcula los 4 KPIs principales, gráficos por carrera, distribución de estados y evolución."""
+    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id)
+
+    # 1. Total inscritos únicos y total carreras con estudiantes
+    q_kpis = f"""
+        SELECT
+            COUNT(DISTINCT m.estudiante_id) AS total_inscritos,
+            COUNT(DISTINCT m.carrera_id)    AS total_carreras
+        FROM sgetecba.matriculaciones m
+        JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+        WHERE {where_sql}
+    """
+    row_kpi = db.execute(text(q_kpis), params).mappings().first()
+    total_inscritos = int(row_kpi["total_inscritos"] or 0) if row_kpi else 0
+    carreras_con_estudiantes = int(row_kpi["total_carreras"] or 0) if row_kpi else 0
+
+    # 2. Total abandonos institucionales
+    q_abandonos = f"""
+        SELECT COUNT(DISTINCT ae.estudiante_id) AS total_abandonos
+        FROM sgetecba.abandonos_estudiantes ae
+        JOIN sgetecba.matriculaciones m ON m.estudiante_id = ae.estudiante_id
+        JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+        WHERE ae.eliminado_en IS NULL
+          AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+          AND {where_sql}
+    """
+    row_aband = db.execute(text(q_abandonos), params).mappings().first()
+    total_abandonos = int(row_aband["total_abandonos"] or 0) if row_aband else 0
+
+    # 3. Activos al cierre:
+    q_activos = f"""
+        SELECT COUNT(DISTINCT m.estudiante_id) AS activos_al_cierre
+        FROM sgetecba.matriculaciones m
+        JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+        JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        WHERE {where_sql}
+          AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'INACTIVO', 'SUSPENDIDO')
+          AND NOT EXISTS (
+              SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+              WHERE ae.estudiante_id = m.estudiante_id
+                AND ae.eliminado_en IS NULL
+                AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+          )
+    """
+    row_activos = db.execute(text(q_activos), params).mappings().first()
+    activos_al_cierre = int(row_activos["activos_al_cierre"] or 0) if row_activos else 0
+
+    # Variación respecto al periodo anterior
+    variacion_pct: float | None = None
+    desc_variacion = "Todos los períodos considerados"
+    if periodo_id and periodo_id > 0:
+        curr_per = db.execute(
+            text("SELECT id, modalidad_academica_id, fecha_inicio FROM sgetecba.periodos_academicos WHERE id = :pid"),
+            {"pid": periodo_id},
+        ).mappings().first()
+        if curr_per:
+            ant_per = db.execute(
+                text("""
+                    SELECT id, nombre
+                    FROM sgetecba.periodos_academicos
+                    WHERE modalidad_academica_id = :mid
+                      AND id != :curr_id
+                      AND activo = true AND eliminado_en IS NULL
+                    ORDER BY id DESC
+                    LIMIT 1
+                """),
+                {"mid": curr_per["modalidad_academica_id"], "curr_id": periodo_id},
+            ).mappings().first()
+            if ant_per:
+                prev_insc = db.execute(
+                    text("""
+                        SELECT COUNT(DISTINCT estudiante_id)
+                        FROM sgetecba.matriculaciones
+                        WHERE periodo_academico_id = :prev_id
+                          AND eliminado_en IS NULL AND activo = true
+                    """),
+                    {"prev_id": ant_per["id"]},
+                ).scalar() or 0
+                if prev_insc > 0:
+                    variacion_pct = round(((total_inscritos - prev_insc) / prev_insc) * 100, 1)
+                    desc_variacion = f"vs período anterior ({ant_per['nombre']})"
+                else:
+                    desc_variacion = f"Período anterior ({ant_per['nombre']}) sin matrículas"
+            else:
+                desc_variacion = "Primer período registrado de esta modalidad"
+
+    # 4. Gráfico 1: Estudiantes por carrera
+    q_carreras = f"""
+        SELECT
+            c.id     AS carrera_id,
+            c.nombre AS carrera_nombre,
+            COUNT(DISTINCT m.estudiante_id) AS total_estudiantes
+        FROM sgetecba.carreras c
+        JOIN sgetecba.matriculaciones m ON m.carrera_id = c.id
+        JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+        WHERE c.eliminado_en IS NULL AND {where_sql}
+        GROUP BY c.id, c.nombre
+        ORDER BY total_estudiantes DESC, c.nombre ASC
+    """
+    carreras_data = [
+        {
+            "carrera_id": r["carrera_id"],
+            "carrera_nombre": r["carrera_nombre"],
+            "total_estudiantes": int(r["total_estudiantes"]),
+        }
+        for r in db.execute(text(q_carreras), params).mappings().all()
+    ]
+
+    # 5. Gráfico 2: Distribución del estado académico
+    pct_activos = round((activos_al_cierre / total_inscritos) * 100, 1) if total_inscritos > 0 else 0.0
+    pct_abandonos = round((total_abandonos / total_inscritos) * 100, 1) if total_inscritos > 0 else 0.0
+    distribucion_estado = [
+        {"estado": "Activos al cierre", "cantidad": activos_al_cierre, "porcentaje": pct_activos, "color": "#1E3A5F"},
+        {"estado": "Abandonos institucionales", "cantidad": total_abandonos, "porcentaje": pct_abandonos, "color": "#EF4444"},
+    ]
+    otros_cantidad = max(total_inscritos - (activos_al_cierre + total_abandonos), 0)
+    if otros_cantidad > 0:
+        pct_otros = round((otros_cantidad / total_inscritos) * 100, 1)
+        distribucion_estado.append({"estado": "En transición / Licencia", "cantidad": otros_cantidad, "porcentaje": pct_otros, "color": "#EAB308"})
+
+    # 6. Gráfico 3: Evolución académica entre periodos
+    q_per_evo = """
+        SELECT pa.id, pa.nombre, pa.codigo, ma.nombre AS modalidad_nombre
+        FROM sgetecba.periodos_academicos pa
+        LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = pa.modalidad_academica_id
+        WHERE pa.activo = true AND pa.eliminado_en IS NULL
+    """
+    p_evo_params: dict[str, Any] = {}
+    if modalidad_id and modalidad_id > 0:
+        q_per_evo += " AND pa.modalidad_academica_id = :mid"
+        p_evo_params["mid"] = modalidad_id
+    q_per_evo += " ORDER BY pa.fecha_inicio ASC NULLS LAST, pa.id ASC"
+
+    periodos_evo = db.execute(text(q_per_evo), p_evo_params).mappings().all()
+    evolucion_data = []
+    for p in periodos_evo:
+        pid = p["id"]
+        insc = db.execute(
+            text("SELECT COUNT(DISTINCT estudiante_id) FROM sgetecba.matriculaciones WHERE periodo_academico_id = :pid AND eliminado_en IS NULL AND activo = true"),
+            {"pid": pid},
+        ).scalar() or 0
+        aband = db.execute(
+            text("""
+                SELECT COUNT(DISTINCT ae.estudiante_id)
+                FROM sgetecba.abandonos_estudiantes ae
+                JOIN sgetecba.matriculaciones m ON m.estudiante_id = ae.estudiante_id
+                WHERE m.periodo_academico_id = :pid
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            """),
+            {"pid": pid},
+        ).scalar() or 0
+        act = max(insc - aband, 0)
+        evolucion_data.append({
+            "periodo_id": pid,
+            "periodo_nombre": p["nombre"],
+            "periodo_codigo": p["codigo"],
+            "modalidad": p["modalidad_nombre"],
+            "matriculados": insc,
+            "abandonos": aband,
+            "activos": act,
+        })
+
+    return {
+        "generado_en": datetime.utcnow().isoformat(),
+        "kpis": {
+            "total_inscritos": total_inscritos,
+            "total_abandonos": total_abandonos,
+            "activos_al_cierre": activos_al_cierre,
+            "carreras_con_estudiantes": carreras_con_estudiantes,
+            "variacion_inscritos_pct": variacion_pct,
+            "descripcion_variacion": desc_variacion,
+        },
+        "estudiantes_por_carrera": carreras_data,
+        "distribucion_estado": distribucion_estado,
+        "evolucion": evolucion_data,
+    }
+
+
+@router.get("/dashboard-academico/comparativa-periodo", summary="Nómina y métricas de carreras por período para comparativa")
+def dashboard_academico_comparativa_periodo(
+    periodo_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> dict[str, Any]:
+    """Retorna las carreras con estudiantes matriculados, activos y abandonos para un período específico."""
+    filtro_periodo = ""
+    params: dict[str, Any] = {}
+    if periodo_id and periodo_id > 0:
+        filtro_periodo = "AND m.periodo_academico_id = :periodo_id"
+        params["periodo_id"] = periodo_id
+
+    q = f"""
+        SELECT 
+            c.id AS carrera_id,
+            c.nombre AS carrera_nombre,
+            COUNT(DISTINCT m.estudiante_id) AS total_estudiantes,
+            COUNT(DISTINCT CASE WHEN ae.id IS NOT NULL AND ae.eliminado_en IS NULL AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA') THEN ae.estudiante_id END) AS abandonos
+        FROM sgetecba.matriculaciones m
+        JOIN sgetecba.carreras c ON c.id = m.carrera_id AND c.eliminado_en IS NULL
+        LEFT JOIN sgetecba.abandonos_estudiantes ae ON ae.estudiante_id = m.estudiante_id AND ae.eliminado_en IS NULL
+        WHERE m.eliminado_en IS NULL AND m.activo = true {filtro_periodo}
+        GROUP BY c.id, c.nombre
+        ORDER BY total_estudiantes DESC, c.nombre ASC
+    """
+    rows = db.execute(text(q), params).mappings().all()
+    carreras = [
+        {
+            "carrera_id": int(r["carrera_id"]),
+            "carrera_nombre": r["carrera_nombre"],
+            "total_estudiantes": int(r["total_estudiantes"]),
+            "activos": max(int(r["total_estudiantes"]) - int(r["abandonos"]), 0),
+            "abandonos": int(r["abandonos"]),
+        }
+        for r in rows
+    ]
+    return {
+        "periodo_id": periodo_id,
+        "carreras": carreras,
+    }
+
+
+@router.get("/dashboard-academico/estudiantes", summary="Listado paginado de estudiantes para el Dashboard")
+def dashboard_academico_estudiantes(
+    tipo: str = Query("inscritos", pattern="^(inscritos|abandonos|activos|congelados|retirados|inactivos|licencias)$"),
+    modalidad_id: int | None = Query(default=None),
+    periodo_id: int | None = Query(default=None),
+    carrera_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> dict[str, Any]:
+    """Retorna los estudiantes para las pestañas (inscritos, abandonos, activos, congelados, retirados, inactivos, licencias) con filtros y paginación."""
+    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id, search)
+
+    if tipo == "inscritos":
+        extra_inscritos = """
+            AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'CONGELADO', 'SUSPENDIDO', 'INACTIVO', 'LICENCIA')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        count_sql = f"""
+            SELECT COUNT(DISTINCT e.id)
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            WHERE {where_sql} {extra_inscritos}
+        """
+        data_sql = f"""
+            SELECT
+                e.id                AS estudiante_id,
+                e.nombre_completo,
+                e.codigo_estudiante,
+                e.cedula_identidad,
+                c.id                AS carrera_id,
+                c.nombre            AS carrera_nombre,
+                pa.id               AS periodo_id,
+                pa.nombre           AS periodo_nombre,
+                MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno_nombre,
+                MAX(m.numero_matricula) AS numero_matricula,
+                MAX(m.fecha_matricula) AS fecha_matricula
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_inscritos}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.id, c.nombre, pa.id, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT :limit OFFSET :offset
+        """
+    elif tipo == "abandonos":
+        extra_aband = """
+            AND (
+                ae.id IS NOT NULL
+                OR COALESCE(ee.codigo, '') = 'ABANDONO'
+                OR e.estado_estudiante_id = 4
+            )
+        """
+        count_sql = f"""
+            SELECT COUNT(DISTINCT e.id)
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.abandonos_estudiantes ae ON ae.estudiante_id = m.estudiante_id
+                 AND ae.eliminado_en IS NULL
+                 AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            WHERE {where_sql} {extra_aband}
+        """
+        data_sql = f"""
+            SELECT
+                e.id                AS estudiante_id,
+                e.nombre_completo,
+                e.codigo_estudiante,
+                e.cedula_identidad,
+                c.id                AS carrera_id,
+                c.nombre            AS carrera_nombre,
+                pa.id               AS periodo_id,
+                pa.nombre           AS periodo_nombre,
+                MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno_nombre,
+                MAX(COALESCE(ma.nombre, 'Sin especificar')) AS motivo_abandono,
+                MAX(COALESCE(ae.fecha_abandono, e.actualizado_en::date)) AS fecha_abandono,
+                MAX(COALESCE(ae.tipo_abandono, 'INSTITUCIONAL')) AS tipo_abandono
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            LEFT JOIN sgetecba.abandonos_estudiantes ae ON ae.estudiante_id = m.estudiante_id
+                 AND ae.eliminado_en IS NULL
+                 AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            LEFT JOIN sgetecba.motivos_abandono ma ON ma.id = ae.motivo_abandono_id
+            WHERE {where_sql} {extra_aband}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.id, c.nombre, pa.id, pa.nombre
+            ORDER BY MAX(COALESCE(ae.fecha_abandono, e.actualizado_en::date)) DESC, e.nombre_completo ASC
+            LIMIT :limit OFFSET :offset
+        """
+    elif tipo in ("congelados", "retirados", "inactivos", "licencias"):
+        # Mapeo según el estado específico
+        cond_map = {
+            "congelados": ("CONGELADO", 14),
+            "retirados": ("SUSPENDIDO", 5),
+            "inactivos": ("INACTIVO", 2),
+            "licencias": ("LICENCIA", 7),
+        }
+        cod_target, id_target = cond_map[tipo]
+        extra_estado = f"""
+            AND (UPPER(ee.codigo) = '{cod_target}' OR ee.id = {id_target} OR UPPER(ee.nombre) LIKE '%{cod_target[:5]}%')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+
+        count_sql = f"""
+            SELECT COUNT(DISTINCT e.id)
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            WHERE {where_sql} {extra_estado}
+        """
+        data_sql = f"""
+            SELECT
+                e.id                AS estudiante_id,
+                e.nombre_completo,
+                e.codigo_estudiante,
+                e.cedula_identidad,
+                c.id                AS carrera_id,
+                c.nombre            AS carrera_nombre,
+                pa.id               AS periodo_id,
+                pa.nombre           AS periodo_nombre,
+                MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno_nombre,
+                MAX(COALESCE(ee.nombre, '{tipo.capitalize()}')) AS estado_cierre,
+                MAX(m.numero_matricula) AS numero_matricula,
+                MAX(m.fecha_matricula) AS fecha_matricula
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_estado}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.id, c.nombre, pa.id, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT :limit OFFSET :offset
+        """
+    else:  # activos
+        extra_activos = """
+            AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'INACTIVO', 'SUSPENDIDO', 'CONGELADO', 'LICENCIA')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        count_sql = f"""
+            SELECT COUNT(DISTINCT e.id)
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            WHERE {where_sql} {extra_activos}
+        """
+        data_sql = f"""
+            SELECT
+                e.id                AS estudiante_id,
+                e.nombre_completo,
+                e.codigo_estudiante,
+                e.cedula_identidad,
+                c.id                AS carrera_id,
+                c.nombre            AS carrera_nombre,
+                pa.id               AS periodo_id,
+                pa.nombre           AS periodo_nombre,
+                MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno_nombre,
+                MAX(COALESCE(ee.nombre, 'Activo')) AS estado_cierre
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_activos}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.id, c.nombre, pa.id, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT :limit OFFSET :offset
+        """
+
+    total = db.execute(text(count_sql), params).scalar() or 0
+    offset = (page - 1) * page_size
+    query_params = {**params, "limit": page_size, "offset": offset}
+    rows = db.execute(text(data_sql), query_params).mappings().all()
+
+    items = []
+    for r in rows:
+        d = dict(r)
+        if "fecha_matricula" in d and d["fecha_matricula"]:
+            d["fecha_matricula"] = str(d["fecha_matricula"])
+        if "fecha_abandono" in d and d["fecha_abandono"]:
+            d["fecha_abandono"] = str(d["fecha_abandono"])
+        items.append(d)
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+@router.get("/dashboard-academico/exportar-pdf", summary="Exportar reporte del Dashboard Académico en PDF")
+def dashboard_academico_exportar_pdf(
+    tipo: str = Query("inscritos", pattern="^(inscritos|abandonos|activos|congelados|retirados|inactivos|licencias)$"),
+    modalidad_id: int | None = Query(default=None),
+    periodo_id: int | None = Query(default=None),
+    carrera_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> Response:
+    """Genera un archivo PDF oficial con el formato institucional TECBA."""
+    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id, search)
+
+    # Nombres de filtros para el encabezado
+    mod_nombre = "Todas"
+    if modalidad_id and modalidad_id > 0:
+        m_row = db.execute(text("SELECT nombre FROM sgetecba.modalidades_academicas WHERE id = :id"), {"id": modalidad_id}).scalar()
+        if m_row:
+            mod_nombre = m_row
+    per_nombre = "Todos"
+    if periodo_id and periodo_id > 0:
+        p_row = db.execute(text("SELECT nombre FROM sgetecba.periodos_academicos WHERE id = :id"), {"id": periodo_id}).scalar()
+        if p_row:
+            per_nombre = p_row
+    carr_nombre = "Todas"
+    if carrera_id and carrera_id > 0:
+        c_row = db.execute(text("SELECT nombre FROM sgetecba.carreras WHERE id = :id"), {"id": carrera_id}).scalar()
+        if c_row:
+            carr_nombre = c_row
+
+    if tipo == "inscritos":
+        titulo_doc = "Reporte de Estudiantes Inscritos"
+        extra_inscritos = """
+            AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'CONGELADO', 'SUSPENDIDO', 'INACTIVO', 'LICENCIA')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, e.cedula_identidad,
+                   c.nombre AS carrera, pa.nombre AS periodo, MAX(COALESCE(t.nombre, '—')) AS turno,
+                   MAX(m.numero_matricula) AS numero_matricula, MAX(m.fecha_matricula) AS fecha_matricula
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_inscritos}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.nombre, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT 2000
+        """
+        table_headers = ["Estudiante", "Código", "C.I.", "Carrera", "Período", "Turno", "N° Matrícula", "Fecha"]
+        col_widths = [5.5 * cm, 2.3 * cm, 2.1 * cm, 4.4 * cm, 3.5 * cm, 2.3 * cm, 3.0 * cm, 2.2 * cm]
+    elif tipo == "abandonos":
+        titulo_doc = "Reporte de Abandonos Institucionales"
+        extra_aband = "AND ae.eliminado_en IS NULL AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')"
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, c.nombre AS carrera,
+                   pa.nombre AS periodo, MAX(COALESCE(t.nombre, '—')) AS turno,
+                   MAX(COALESCE(ma.nombre, 'Sin especificar')) AS motivo,
+                   MAX(ae.fecha_abandono) AS fecha_abandono, MAX(COALESCE(ae.tipo_abandono, 'INSTITUCIONAL')) AS tipo_abandono
+            FROM sgetecba.abandonos_estudiantes ae
+            JOIN sgetecba.matriculaciones m ON m.estudiante_id = ae.estudiante_id
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            LEFT JOIN sgetecba.motivos_abandono ma ON ma.id = ae.motivo_abandono_id
+            WHERE {where_sql} {extra_aband}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, c.nombre, pa.nombre
+            ORDER BY MAX(ae.fecha_abandono) DESC, e.nombre_completo ASC
+            LIMIT 2000
+        """
+        table_headers = ["Estudiante", "Código", "Carrera", "Período", "Turno", "Motivo", "Fecha", "Tipo"]
+        col_widths = [5.5 * cm, 2.3 * cm, 4.4 * cm, 3.5 * cm, 2.3 * cm, 3.8 * cm, 2.2 * cm, 2.3 * cm]
+    elif tipo in ("congelados", "retirados", "inactivos", "licencias"):
+        titulos_map = {
+            "congelados": "Reporte de Estudiantes Congelados",
+            "retirados": "Reporte de Estudiantes Retirados",
+            "inactivos": "Reporte de Estudiantes Inactivos",
+            "licencias": "Reporte de Estudiantes con Licencia",
+        }
+        titulo_doc = titulos_map[tipo]
+        cond_map = {
+            "congelados": ("CONGELADO", 14),
+            "retirados": ("SUSPENDIDO", 5),
+            "inactivos": ("INACTIVO", 2),
+            "licencias": ("LICENCIA", 7),
+        }
+        cod_target, id_target = cond_map[tipo]
+        extra_estado = f"""
+            AND (UPPER(ee.codigo) = '{cod_target}' OR ee.id = {id_target} OR UPPER(ee.nombre) LIKE '%{cod_target[:5]}%')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, e.cedula_identidad,
+                   c.nombre AS carrera, pa.nombre AS periodo, MAX(COALESCE(t.nombre, '—')) AS turno,
+                   MAX(COALESCE(ee.nombre, '{tipo.capitalize()}')) AS estado
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_estado}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.nombre, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT 2000
+        """
+        table_headers = ["Estudiante", "Código", "C.I.", "Carrera", "Período", "Turno", "Estado"]
+        col_widths = [6.2 * cm, 2.5 * cm, 2.3 * cm, 5.0 * cm, 4.0 * cm, 2.5 * cm, 2.8 * cm]
+    else:  # activos
+        titulo_doc = "Reporte de Estudiantes Activos al Cierre"
+        extra_activos = """
+            AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'INACTIVO', 'SUSPENDIDO', 'CONGELADO', 'LICENCIA')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, e.cedula_identidad,
+                   c.nombre AS carrera, pa.nombre AS periodo, MAX(COALESCE(t.nombre, '—')) AS turno,
+                   MAX(COALESCE(ee.nombre, 'Activo')) AS estado_cierre
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_activos}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.nombre, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT 2000
+        """
+        table_headers = ["Estudiante", "Código", "C.I.", "Carrera", "Período", "Turno", "Estado al Cierre"]
+        col_widths = [6.2 * cm, 2.5 * cm, 2.3 * cm, 5.0 * cm, 4.0 * cm, 2.5 * cm, 2.8 * cm]
+
+    rows = db.execute(text(query_sql), params).fetchall()
+
+    pw = landscape(A4)[0] - 3 * cm
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=landscape(A4),
+        leftMargin=1.5 * cm, rightMargin=1.5 * cm,
+        topMargin=1.5 * cm, bottomMargin=1.5 * cm,
+    )
+
+    story = []
+    story += encabezado_institucional(pw, titulo_doc)
+    story += caja_resumen([
+        ("Modalidad", mod_nombre),
+        ("Período", per_nombre),
+        ("Carrera", carr_nombre),
+        ("Total Registros", str(len(rows))),
+    ], pw)
+
+    tabla_data = [table_headers]
+    for r in rows:
+        row_vals = []
+        for val in r:
+            row_vals.append(str(val) if val is not None else "—")
+        tabla_data.append(row_vals)
+
+    tabla = Table(tabla_data, colWidths=col_widths, repeatRows=1)
+    tabla.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), _NARANJA),
+        ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.white, rl_colors.HexColor("#fff7f0")]),
+        ("GRID", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#e2e8f0")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    story.append(tabla)
+    story.append(Spacer(1, 0.4 * cm))
+
+    styles = getSampleStyleSheet()
+    style_footer = ParagraphStyle("footer", parent=styles["Normal"], fontSize=8, textColor=rl_colors.HexColor("#94a3b8"))
+    story.append(Paragraph(
+        f"Generado el {date.today().strftime('%d/%m/%Y')} — SGETECBA · Sistema de Gestión Estudiantil TECBA",
+        style_footer,
+    ))
+
+    doc.build(story)
+    buffer.seek(0)
+    return Response(
+        content=buffer.read(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=dashboard_academico_{tipo}.pdf"},
+    )
+
+
+@router.get("/dashboard-academico/exportar-excel", summary="Exportar reporte del Dashboard Académico en Excel")
+def dashboard_academico_exportar_excel(
+    tipo: str = Query("inscritos", pattern="^(inscritos|abandonos|activos|congelados|retirados|inactivos|licencias)$"),
+    modalidad_id: int | None = Query(default=None),
+    periodo_id: int | None = Query(default=None),
+    carrera_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
+) -> Response:
+    """Genera un archivo Excel (.xlsx) oficial con openpyxl respetando los filtros."""
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id, search)
+
+    if tipo == "inscritos":
+        sheet_title = "Inscritos"
+        extra_inscritos = """
+            AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'CONGELADO', 'SUSPENDIDO', 'INACTIVO', 'LICENCIA')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, e.cedula_identidad,
+                   c.nombre AS carrera, pa.nombre AS periodo, MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno,
+                   MAX(m.numero_matricula) AS numero_matricula, MAX(m.fecha_matricula) AS fecha_matricula
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_inscritos}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.nombre, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT 5000
+        """
+        headers = ["Nombre Completo", "Código Estudiante", "Cédula de Identidad", "Carrera", "Período", "Turno", "N° Matrícula", "Fecha Matrícula"]
+    elif tipo == "abandonos":
+        sheet_title = "Abandonos"
+        extra_aband = "AND ae.eliminado_en IS NULL AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')"
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, c.nombre AS carrera,
+                   pa.nombre AS periodo, MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno,
+                   MAX(COALESCE(ma.nombre, 'Sin especificar')) AS motivo,
+                   MAX(ae.fecha_abandono) AS fecha_abandono, MAX(COALESCE(ae.tipo_abandono, 'INSTITUCIONAL')) AS tipo_abandono
+            FROM sgetecba.abandonos_estudiantes ae
+            JOIN sgetecba.matriculaciones m ON m.estudiante_id = ae.estudiante_id
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            LEFT JOIN sgetecba.motivos_abandono ma ON ma.id = ae.motivo_abandono_id
+            WHERE {where_sql} {extra_aband}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, c.nombre, pa.nombre
+            ORDER BY MAX(ae.fecha_abandono) DESC, e.nombre_completo ASC
+            LIMIT 5000
+        """
+        headers = ["Nombre Completo", "Código Estudiante", "Carrera", "Período", "Turno", "Motivo de Abandono", "Fecha de Abandono", "Tipo de Abandono"]
+    elif tipo in ("congelados", "retirados", "inactivos", "licencias"):
+        titulos_map = {
+            "congelados": "Congelados",
+            "retirados": "Retirados",
+            "inactivos": "Inactivos",
+            "licencias": "Licencias",
+        }
+        sheet_title = titulos_map[tipo]
+        cond_map = {
+            "congelados": ("CONGELADO", 14),
+            "retirados": ("SUSPENDIDO", 5),
+            "inactivos": ("INACTIVO", 2),
+            "licencias": ("LICENCIA", 7),
+        }
+        cod_target, id_target = cond_map[tipo]
+        extra_estado = f"""
+            AND (UPPER(ee.codigo) = '{cod_target}' OR ee.id = {id_target} OR UPPER(ee.nombre) LIKE '%{cod_target[:5]}%')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, e.cedula_identidad,
+                   c.nombre AS carrera, pa.nombre AS periodo, MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno,
+                   MAX(COALESCE(ee.nombre, '{tipo.capitalize()}')) AS estado
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_estado}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.nombre, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT 5000
+        """
+        headers = ["Nombre Completo", "Código Estudiante", "Cédula de Identidad", "Carrera", "Período", "Turno", "Estado"]
+    else:  # activos
+        sheet_title = "Activos al Cierre"
+        extra_activos = """
+            AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'INACTIVO', 'SUSPENDIDO', 'CONGELADO', 'LICENCIA')
+            AND NOT EXISTS (
+                SELECT 1 FROM sgetecba.abandonos_estudiantes ae
+                WHERE ae.estudiante_id = m.estudiante_id
+                  AND ae.eliminado_en IS NULL
+                  AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+            )
+        """
+        query_sql = f"""
+            SELECT e.nombre_completo, e.codigo_estudiante, e.cedula_identidad,
+                   c.nombre AS carrera, pa.nombre AS periodo, MAX(COALESCE(t.nombre, 'Sin asignar')) AS turno,
+                   MAX(COALESCE(ee.nombre, 'Activo')) AS estado_cierre
+            FROM sgetecba.matriculaciones m
+            JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            JOIN sgetecba.periodos_academicos pa ON pa.id = m.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = m.turno_id
+            WHERE {where_sql} {extra_activos}
+            GROUP BY e.id, e.nombre_completo, e.codigo_estudiante, e.cedula_identidad, c.nombre, pa.nombre
+            ORDER BY e.nombre_completo ASC
+            LIMIT 5000
+        """
+        headers = ["Nombre Completo", "Código Estudiante", "Cédula de Identidad", "Carrera", "Período", "Turno", "Estado al Cierre"]
+
+    rows = db.execute(text(query_sql), params).fetchall()
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = sheet_title
+
+    # Estilos
+    title_font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    title_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="DC661F", end_color="DC661F", fill_type="solid")
+    border_thin = Border(
+        left=Side(style="thin", color="E2E8F0"),
+        right=Side(style="thin", color="E2E8F0"),
+        top=Side(style="thin", color="E2E8F0"),
+        bottom=Side(style="thin", color="E2E8F0"),
+    )
+    alt_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    # Fila 1: Título institucional
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    title_cell = ws.cell(row=1, column=1, value=f"SGETECBA — Dashboard Académico ({sheet_title})")
+    title_cell.font = title_font
+    title_cell.fill = title_fill
+    title_cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 32
+
+    # Fila 2: Subtítulo
+    ws.cell(row=2, column=1, value=f"Generado el {date.today().strftime('%d/%m/%Y')} | Total registros: {len(rows)}").font = Font(size=9, italic=True, color="64748B")
+    ws.row_dimensions[2].height = 18
+
+    # Fila 4: Encabezados de tabla
+    for col_idx, h in enumerate(headers, start=1):
+        c = ws.cell(row=4, column=col_idx, value=h)
+        c.font = header_font
+        c.fill = header_fill
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border_thin
+    ws.row_dimensions[4].height = 24
+
+    # Filas de datos
+    for row_idx, r in enumerate(rows, start=5):
+        is_even = (row_idx % 2 == 0)
+        for col_idx, val in enumerate(r, start=1):
+            cell_val = str(val) if val is not None else ""
+            c = ws.cell(row=row_idx, column=col_idx, value=cell_val)
+            c.border = border_thin
+            if is_even:
+                c.fill = alt_fill
+            c.alignment = Alignment(vertical="center")
+        ws.row_dimensions[row_idx].height = 20
+
+    # Autoajuste de anchos de columna
+    for col in ws.columns:
+        max_len = max(len(str(cell.value or "")) for cell in col)
+        col_letter = openpyxl.utils.get_column_letter(col[0].column)
+        ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+
+    return Response(
+        content=buffer.read(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename=dashboard_academico_{tipo}.xlsx"},
+    )
+

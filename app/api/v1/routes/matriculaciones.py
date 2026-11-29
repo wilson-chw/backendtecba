@@ -151,7 +151,7 @@ def _row_to_read(row: dict) -> MatriculacionRead:
 @router.get("", response_model=PaginatedResponse[MatriculacionRead])
 def get_matriculaciones(
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
+    page_size: int = Query(default=20, ge=1, le=500),
     estudiante_id: int | None = Query(default=None),
     oferta_asignatura_id: int | None = Query(default=None),
     carrera_id: int | None = Query(default=None),
@@ -1937,4 +1937,4 @@ def descargar_kardex_pdf(
     )
 
 
-
+
