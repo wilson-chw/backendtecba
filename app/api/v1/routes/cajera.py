@@ -4,7 +4,7 @@ import uuid
 from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import text, bindparam
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -12,6 +12,8 @@ from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
 from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
+from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
+from app.services.padron_deudores_pdf import generar_padron_deudores_pdf
 
 router = APIRouter()
 
@@ -224,136 +226,244 @@ def _obtener_turno_caja_activo(db: Session, usuario_id: int) -> int | None:
 
 @router.get("/dashboard")
 def dashboard_caja(
+    periodos: Optional[str] = Query(default=None, description="IDs de periodos académicos separados por coma"),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
-    """Indicadores de Caja: preinscriptos, inscriptos y planes por carrera."""
-    conteos = db.execute(
+    """Indicadores de Caja: segmentación de estudiantes por período y balance financiero."""
+    # 1. Obtener todos los períodos académicos disponibles
+    periodos_disponibles_rows = db.execute(
         text("""
-            SELECT
-                COUNT(*) FILTER (WHERE ee.codigo = 'PREINSCRITO') AS preinscritos,
-                COUNT(*) FILTER (WHERE ee.codigo = 'INSCRITO') AS inscritos,
-                COUNT(*) FILTER (
-                    WHERE ee.codigo = 'INSCRITO'
-                      AND EXISTS (
-                          SELECT 1
-                          FROM sgetecba.planes_pago_estudiante p
-                          WHERE p.estudiante_id = e.id AND p.eliminado_en IS NULL
-                      )
-                ) AS inscritos_con_plan
-            FROM sgetecba.estudiantes e
-            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
-            WHERE e.eliminado_en IS NULL
-        """),
-    ).mappings().first()
-
-    becados = db.execute(
-        text("""
-            SELECT COUNT(DISTINCT be.estudiante_id)
-            FROM sgetecba.becas_estudiante be
-            JOIN sgetecba.estudiantes e ON e.id = be.estudiante_id AND e.eliminado_en IS NULL
-            WHERE be.activo = true AND be.eliminado_en IS NULL
-        """),
-    ).scalar() or 0
-
-    totales = db.execute(
-        text("""
-            SELECT
-                COUNT(p.id) AS planes,
-                COALESCE(SUM(p.total_plan), 0) AS total_plan,
-                COALESCE(SUM(p.total_pagado), 0) AS total_pagado,
-                COALESCE(SUM(p.saldo), 0) AS saldo
-            FROM sgetecba.planes_pago_estudiante p
-            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id AND e.eliminado_en IS NULL
-            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
-            WHERE p.eliminado_en IS NULL AND ee.codigo = 'INSCRITO'
-        """),
-    ).mappings().first()
-
-    carreras_rows = db.execute(
-        text("""
-            SELECT
-                COALESCE(c.id, 0) AS carrera_id,
-                COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
-                COUNT(DISTINCT p.estudiante_id) AS estudiantes_con_plan,
-                COUNT(p.id) AS planes,
-                COALESCE(SUM(p.total_plan), 0) AS total_plan,
-                COALESCE(SUM(p.total_pagado), 0) AS total_pagado,
-                COALESCE(SUM(p.saldo), 0) AS saldo
-            FROM sgetecba.planes_pago_estudiante p
-            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id AND e.eliminado_en IS NULL
-            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
-            LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
-            WHERE p.eliminado_en IS NULL AND ee.codigo = 'INSCRITO'
-            GROUP BY c.id, c.nombre
-            ORDER BY estudiantes_con_plan DESC, carrera_nombre
-        """),
+            SELECT id, nombre, codigo, COALESCE(activo, false) AS activo, COALESCE(actual, false) AS actual
+            FROM sgetecba.periodos_academicos
+            WHERE eliminado_en IS NULL
+            ORDER BY actual DESC, activo DESC, id DESC
+        """)
     ).mappings().all()
 
-    detalle_rows = db.execute(
-        text("""
-            SELECT
-                e.id AS estudiante_id,
-                e.nombre_completo,
-                COALESCE(e.cedula_identidad, '') AS cedula_identidad,
-                COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
-                COALESCE(p.carrera_id, e.carrera_id) AS carrera_id,
-                COALESCE(pc.nombre, ec.nombre, 'Sin carrera') AS carrera_nombre,
-                COALESCE(b.condicion, 'REGULAR') AS condicion,
-                b.id AS beca_id,
-                p.id AS plan_id,
-                COALESCE(p.total_plan, 0) AS total_plan,
-                COALESCE(p.total_beca, 0) AS total_beca,
-                COALESCE(p.total_pagado, 0) AS total_pagado,
-                COALESCE(p.saldo, 0) AS saldo,
-                p.estado AS estado_plan
-            FROM sgetecba.estudiantes e
-            JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
-            LEFT JOIN LATERAL (
-                SELECT be.id, be.condicion
-                FROM sgetecba.becas_estudiante be
-                WHERE be.estudiante_id = e.id
-                  AND be.activo = true
-                  AND be.eliminado_en IS NULL
-                ORDER BY be.id DESC
-                LIMIT 1
-            ) b ON TRUE
-            LEFT JOIN sgetecba.planes_pago_estudiante p
-                ON p.estudiante_id = e.id AND p.eliminado_en IS NULL
-            LEFT JOIN sgetecba.carreras pc ON pc.id = p.carrera_id
-            LEFT JOIN sgetecba.carreras ec ON ec.id = e.carrera_id
-            WHERE e.eliminado_en IS NULL AND ee.codigo = 'INSCRITO'
-            ORDER BY e.nombre_completo, p.id
-        """),
-    ).mappings().all()
-
-    estudiantes_detalle = [
+    periodos_disponibles = [
         {
-            "estudiante_id": int(r["estudiante_id"]),
+            "id": int(p["id"]),
+            "nombre": p["nombre"],
+            "codigo": p["codigo"],
+            "activo": bool(p["activo"]),
+            "actual": bool(p["actual"]),
+            "tipo_periodo": "ANUAL" if "ANUAL" in (p["nombre"] or "").upper() else "SEMESTRAL",
+        }
+        for p in periodos_disponibles_rows
+    ]
+
+    # 2. Determinar períodos seleccionados
+    p_ids = []
+    if periodos:
+        for val in periodos.split(","):
+            val_s = val.strip()
+            if val_s.isdigit():
+                p_ids.append(int(val_s))
+
+    if not p_ids:
+        # Por defecto, seleccionar los que tengan actual=True o activo=True
+        p_ids = [p["id"] for p in periodos_disponibles if p["actual"] or p["activo"]]
+        # Si aún no hay ninguno, tomar el primer período disponible
+        if not p_ids and periodos_disponibles:
+            p_ids = [periodos_disponibles[0]["id"]]
+
+    # Si no hay periodos en el sistema en absoluto
+    if not p_ids:
+        return {
+            "periodos_disponibles": [],
+            "periodos_seleccionados": [],
+            "total_estudiantes": 0,
+            "inscritos": 0,
+            "inscritos_con_plan": 0,
+            "becados": 0,
+            "abandonos": 0,
+            "congelados": 0,
+            "preinscritos": 0,
+            "planes": 0,
+            "total_plan": 0.0,
+            "total_pagado": 0.0,
+            "saldo": 0.0,
+            "total_beca": 0.0,
+            "composicion": {
+                "regulares": 0,
+                "becados_social": 0,
+                "becados_institucional": 0,
+                "abandonos": 0,
+                "congelados": 0,
+                "total": 0,
+            },
+            "cajeros_resumen": [],
+            "ultimos_cobros": [],
+            "estudiantes_detalle": [],
+            "carreras": [],
+        }
+
+    # 3. Consulta de estudiantes vinculados a los períodos seleccionados (por matrícula o plan de pago)
+    detalle_stmt = text("""
+        SELECT DISTINCT ON (e.id)
+            e.id AS estudiante_id,
+            e.nombre_completo,
+            COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+            COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+            COALESCE(ee.codigo, 'INSCRITO') AS estado_codigo,
+            COALESCE(ee.nombre, 'Inscripto') AS estado_nombre,
+            COALESCE(c.id, 0) AS carrera_id,
+            COALESCE(c.nombre, 'Sin Carrera') AS carrera_nombre,
+            p.id AS plan_id,
+            COALESCE(p.total_plan, 0) AS total_plan,
+            COALESCE(p.total_pagado, 0) AS total_pagado,
+            COALESCE(p.total_beca, 0) AS total_beca,
+            COALESCE(p.saldo, 0) AS saldo,
+            COALESCE(b.condicion, 'REGULAR') AS condicion,
+            b.id AS beca_id,
+            p.estado AS estado_plan
+        FROM sgetecba.estudiantes e
+        JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        LEFT JOIN sgetecba.matriculaciones m 
+            ON m.estudiante_id = e.id 
+            AND m.periodo_academico_id IN :pids 
+            AND m.eliminado_en IS NULL
+        LEFT JOIN sgetecba.planes_pago_estudiante p 
+            ON p.estudiante_id = e.id 
+            AND p.periodo_academico_id IN :pids 
+            AND p.eliminado_en IS NULL
+        LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(p.carrera_id, m.carrera_id, e.carrera_id)
+        LEFT JOIN LATERAL (
+            SELECT be.id, be.condicion
+            FROM sgetecba.becas_estudiante be
+            WHERE be.estudiante_id = e.id AND be.activo = true AND be.eliminado_en IS NULL
+            ORDER BY be.id DESC LIMIT 1
+        ) b ON TRUE
+        WHERE (m.id IS NOT NULL OR p.id IS NOT NULL)
+          AND e.eliminado_en IS NULL
+        ORDER BY e.id, p.id DESC
+    """).bindparams(bindparam("pids", expanding=True))
+
+    detalle_rows = db.execute(detalle_stmt, {"pids": p_ids}).mappings().all()
+
+    # Procesar estudiantes y métricas
+    estudiantes_detalle = []
+    inscritos_count = 0
+    abandonos_count = 0
+    congelados_count = 0
+    preinscritos_count = 0
+    inscritos_con_plan_count = 0
+    becados_social_count = 0
+    becados_institucional_count = 0
+    regulares_count = 0
+
+    total_plan_acum = 0.0
+    total_pagado_acum = 0.0  # Recaudación real (incluye pagos de abandonos y congelados)
+    saldo_real_acum = 0.0    # Deuda real activa (SOLO inscritos activos)
+    total_becas_acum = 0.0
+    planes_count = 0
+
+    carreras_map = {}
+
+    for r in detalle_rows:
+        eid = int(r["estudiante_id"])
+        st_code = (r["estado_codigo"] or "INSCRITO").upper()
+        cond = (r["condicion"] or "REGULAR").upper()
+        t_plan = float(r["total_plan"] or 0)
+        t_pagado = float(r["total_pagado"] or 0)
+        t_beca = float(r["total_beca"] or 0)
+        t_saldo = float(r["saldo"] or 0)
+        plan_id = int(r["plan_id"]) if r["plan_id"] is not None else None
+
+        if plan_id:
+            planes_count += 1
+            total_plan_acum += t_plan
+
+        total_pagado_acum += t_pagado
+        total_becas_acum += t_beca
+
+        # Clasificación por estado académico
+        if st_code == "INSCRITO":
+            inscritos_count += 1
+            saldo_real_acum += t_saldo  # Solo los INSCRITOS generan deuda real activa
+            if plan_id:
+                inscritos_con_plan_count += 1
+            if cond == "REGULAR":
+                regulares_count += 1
+        elif st_code == "ABANDONO":
+            abandonos_count += 1
+        elif st_code == "CONGELADO":
+            congelados_count += 1
+        elif st_code == "PREINSCRITO":
+            preinscritos_count += 1
+
+        if cond == "BECADO":
+            becados_social_count += 1
+        elif cond == "BECADO_INSTITUCIONAL":
+            becados_institucional_count += 1
+
+        # Acumulación por Carrera
+        cid = int(r["carrera_id"]) if r["carrera_id"] else 0
+        cname = r["carrera_nombre"] or "Sin Carrera"
+        if cid not in carreras_map:
+            carreras_map[cid] = {
+                "carrera_id": cid,
+                "carrera_nombre": cname,
+                "total_estudiantes": 0,
+                "inscritos": 0,
+                "becados": 0,
+                "abandonos": 0,
+                "congelados": 0,
+                "inscritos_con_plan": 0,
+                "planes": 0,
+                "total_plan": 0.0,
+                "total_pagado": 0.0,
+                "total_beca": 0.0,
+                "saldo": 0.0,
+            }
+        c_entry = carreras_map[cid]
+        c_entry["total_estudiantes"] += 1
+        if st_code == "INSCRITO":
+            c_entry["inscritos"] += 1
+            c_entry["saldo"] += t_saldo
+            if plan_id:
+                c_entry["inscritos_con_plan"] += 1
+        elif st_code == "ABANDONO":
+            c_entry["abandonos"] += 1
+        elif st_code == "CONGELADO":
+            c_entry["congelados"] += 1
+
+        if cond in ("BECADO", "BECADO_INSTITUCIONAL"):
+            c_entry["becados"] += 1
+
+        if plan_id:
+            c_entry["planes"] += 1
+            c_entry["total_plan"] += t_plan
+        c_entry["total_pagado"] += t_pagado
+        c_entry["total_beca"] += t_beca
+
+        estudiantes_detalle.append({
+            "estudiante_id": eid,
             "nombre_completo": r["nombre_completo"],
             "cedula_identidad": r["cedula_identidad"],
             "codigo_estudiante": r["codigo_estudiante"],
-            "carrera_id": int(r["carrera_id"]) if r["carrera_id"] is not None else None,
-            "carrera_nombre": r["carrera_nombre"] or "Sin carrera",
-            "condicion": r["condicion"] or "REGULAR",
+            "estado_estudiante": st_code,
+            "estado_nombre": r["estado_nombre"],
+            "carrera_id": cid if cid != 0 else None,
+            "carrera_nombre": cname,
+            "condicion": cond,
             "beca_id": int(r["beca_id"]) if r["beca_id"] is not None else None,
-            "plan_id": int(r["plan_id"]) if r["plan_id"] is not None else None,
-            "total_plan": float(r["total_plan"] or 0),
-            "total_beca": float(r["total_beca"] or 0),
-            "total_pagado": float(r["total_pagado"] or 0),
-            "saldo": float(r["saldo"] or 0),
+            "plan_id": plan_id,
+            "total_plan": t_plan,
+            "total_beca": t_beca,
+            "total_pagado": t_pagado,
+            "saldo": t_saldo,
             "estado_plan": r["estado_plan"],
-        }
-        for r in detalle_rows
-    ]
+        })
 
-    regulares = {r["estudiante_id"] for r in estudiantes_detalle if r["condicion"] == "REGULAR"}
-    becados_social = {r["estudiante_id"] for r in estudiantes_detalle if r["condicion"] == "BECADO"}
-    becados_institucional = {
-        r["estudiante_id"] for r in estudiantes_detalle if r["condicion"] == "BECADO_INSTITUCIONAL"
-    }
+    carreras_list = sorted(
+        carreras_map.values(),
+        key=lambda x: (x["inscritos"], x["total_estudiantes"], x["carrera_nombre"]),
+        reverse=True
+    )
 
-    # Estadísticas de cobros agrupados por usuario (Admin Cajera vs Cajas / Operadores)
+    # 4. Estadísticas de cobros agrupados por usuario (Admin Cajera vs Cajas / Operadores)
     cajeros_resumen_rows = db.execute(
         text("""
             SELECT 
@@ -439,36 +549,35 @@ def dashboard_caja(
         for r in ultimos_cobros_rows
     ]
 
+    total_becados = becados_social_count + becados_institucional_count
+
     return {
-        "preinscritos": int(conteos["preinscritos"] or 0) if conteos else 0,
-        "inscritos": int(conteos["inscritos"] or 0) if conteos else 0,
-        "inscritos_con_plan": int(conteos["inscritos_con_plan"] or 0) if conteos else 0,
-        "becados": int(becados or 0),
-        "planes": int(totales["planes"] or 0) if totales else 0,
-        "total_plan": float(totales["total_plan"] or 0) if totales else 0.0,
-        "total_pagado": float(totales["total_pagado"] or 0) if totales else 0.0,
-        "saldo": float(totales["saldo"] or 0) if totales else 0.0,
+        "periodos_disponibles": periodos_disponibles,
+        "periodos_seleccionados": p_ids,
+        "total_estudiantes": len(estudiantes_detalle),
+        "preinscritos": preinscritos_count,
+        "inscritos": inscritos_count,
+        "inscritos_con_plan": inscritos_con_plan_count,
+        "abandonos": abandonos_count,
+        "congelados": congelados_count,
+        "becados": total_becados,
+        "planes": planes_count,
+        "total_plan": total_plan_acum,
+        "total_pagado": total_pagado_acum,
+        "saldo": saldo_real_acum,  # Deuda Real Activa
+        "total_beca": total_becas_acum,
         "composicion": {
-            "regulares": len(regulares),
-            "becados_social": len(becados_social),
-            "becados_institucional": len(becados_institucional),
-            "total": len(regulares | becados_social | becados_institucional),
+            "regulares": regulares_count,
+            "becados_social": becados_social_count,
+            "becados_institucional": becados_institucional_count,
+            "abandonos": abandonos_count,
+            "congelados": congelados_count,
+            "total": len(estudiantes_detalle),
         },
         "cajeros_resumen": cajeros_resumen,
         "ultimos_cobros": ultimos_cobros,
         "estudiantes_detalle": estudiantes_detalle,
-        "carreras": [
-            {
-                "carrera_id": int(r["carrera_id"]),
-                "carrera_nombre": r["carrera_nombre"] or "Sin carrera",
-                "estudiantes_con_plan": int(r["estudiantes_con_plan"] or 0),
-                "planes": int(r["planes"] or 0),
-                "total_plan": float(r["total_plan"] or 0),
-                "total_pagado": float(r["total_pagado"] or 0),
-                "saldo": float(r["saldo"] or 0),
-            }
-            for r in carreras_rows
-        ],
+        "carreras": carreras_list,
     }
 
 
@@ -3393,7 +3502,8 @@ def cerrar_turno_caja(
         ).mappings().first()
         if not turno:
             raise HTTPException(status_code=404, detail="Turno no encontrado.")
-        if turno["usuario_id"] != uid and current_user.get("rol") not in (ROLE_ADMIN, ROLE_ADMIN_CAJERA, "DIRECCION"):
+        user_role = (current_user.get("role_code") or current_user.get("rol") or "").upper()
+        if turno["usuario_id"] != uid and user_role not in (ROLE_ADMIN, ROLE_ADMIN_CAJERA, "DIRECCION"):
             raise HTTPException(status_code=403, detail="No tienes autorización para cerrar el turno de otro cajero.")
     else:
         turno = db.execute(
@@ -3520,7 +3630,7 @@ def listar_turnos_caja(
     current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Listado histórico y de auditoría de turnos de caja con filtros y métricas globales."""
-    user_role = current_user.get("rol", "")
+    user_role = (current_user.get("role_code") or current_user.get("rol") or "").upper()
     is_admin = user_role in (ROLE_ADMIN, ROLE_ADMIN_CAJERA, "DIRECCION")
 
     clauses = ["1=1"]
@@ -3815,6 +3925,356 @@ def descargar_acta_arqueo_pdf(
     )
 
 
+# =====================================================================
+# CONTROL DE CAJAS EN VIVO Y AUDITORÍA INTEGRAL DE COBROS
+# =====================================================================
+
+@router.get("/control-cajas/estado")
+def obtener_estado_control_cajas(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Retorna el estado en tiempo real de cada caja/cajero institucional (EN FUNCIÓN vs SIN INICIAR),
+    junto con sus métricas acumuladas y el balance global de la jornada."""
+    # 1. Obtener todos los operadores de caja / admins de caja activos o que hayan operado turnos
+    cajeros = db.execute(
+        text("""
+            SELECT DISTINCT
+                u.id,
+                u.nombre_usuario,
+                u.nombre_completo,
+                COALESCE(r.nombre, 'Cajero') AS rol_nombre,
+                u.activo
+            FROM sgetecba.usuarios u
+            LEFT JOIN sgetecba.usuario_roles ur ON ur.usuario_id = u.id
+            LEFT JOIN sgetecba.roles r ON r.id = ur.rol_id
+            WHERE (r.nombre IN ('CAJAS', 'ADMIN_CAJERA') OR u.id IN (SELECT DISTINCT usuario_id FROM sgetecba.turnos_caja))
+              AND u.activo = true
+            ORDER BY u.id ASC
+        """)
+    ).mappings().all()
+
+    cajas_res = []
+    cajas_activas_count = 0
+
+    for idx, c in enumerate(cajeros, start=1):
+        uid = c["id"]
+        # Buscar turno abierto actualmente
+        turno = db.execute(
+            text("""
+                SELECT
+                    t.id, t.fecha_apertura, t.hora_apertura, t.monto_inicial,
+                    t.observacion_apertura, t.estado
+                FROM sgetecba.turnos_caja t
+                WHERE t.usuario_id = :uid AND t.estado = 'ABIERTO'
+                ORDER BY t.id DESC
+                LIMIT 1
+            """),
+            {"uid": uid}
+        ).mappings().first()
+
+        if turno:
+            cajas_activas_count += 1
+            tid = turno["id"]
+            # Calcular estadísticas en tiempo real del turno abierto
+            stats = db.execute(
+                text("""
+                    SELECT
+                        COUNT(DISTINCT COALESCE(grupo_comprobante, numero_recibo)) AS cantidad_transacciones,
+                        COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('EFECTIVO', 'EFECTIVO_BS') THEN monto ELSE 0 END), 0) AS total_efectivo,
+                        COALESCE(SUM(CASE WHEN UPPER(metodo_pago) = 'QR' THEN monto ELSE 0 END), 0) AS total_qr,
+                        COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('TRANSFERENCIA', 'BANCO') THEN monto ELSE 0 END), 0) AS total_transferencia,
+                        COALESCE(SUM(monto), 0) AS total_recaudado
+                    FROM sgetecba.pagos_estudiante
+                    WHERE turno_caja_id = :tid AND estado = 'REGISTRADO' AND eliminado_en IS NULL
+                """),
+                {"tid": tid}
+            ).mappings().first()
+
+            monto_ini = float(turno["monto_inicial"] or 0)
+            tot_efectivo = float(stats["total_efectivo"] or 0)
+            tot_qr = float(stats["total_qr"] or 0)
+            tot_transferencia = float(stats["total_transferencia"] or 0)
+            tot_recaudado = float(stats["total_recaudado"] or 0)
+            saldo_esperado = round(monto_ini + tot_efectivo, 2)
+
+            cajas_res.append({
+                "caja_numero": idx,
+                "caja_codigo": f"Caja {idx}",
+                "usuario_id": uid,
+                "nombre_usuario": c["nombre_usuario"],
+                "nombre_completo": c["nombre_completo"],
+                "rol": c["rol_nombre"],
+                "en_funcion": True,
+                "estado": "EN_FUNCION",
+                "turno_id": tid,
+                "fecha_apertura": turno["fecha_apertura"].isoformat() if turno["fecha_apertura"] else None,
+                "hora_apertura": (
+                    turno["fecha_apertura"].strftime("%H:%M:%S")
+                    if turno["fecha_apertura"]
+                    else (str(turno["hora_apertura"]) if turno["hora_apertura"] else None)
+                ),
+                "monto_inicial": monto_ini,
+                "total_efectivo": tot_efectivo,
+                "total_qr": tot_qr,
+                "total_transferencia": tot_transferencia,
+                "total_recaudado": tot_recaudado,
+                "saldo_esperado_efectivo": saldo_esperado,
+                "cantidad_transacciones": int(stats["cantidad_transacciones"] or 0),
+                "observacion_apertura": turno["observacion_apertura"],
+                "ultimo_cierre": None,
+            })
+        else:
+            # Buscar último turno cerrado para mostrar referencia
+            ultimo_cierre = db.execute(
+                text("""
+                    SELECT fecha_cierre, total_recaudado, estado
+                    FROM sgetecba.turnos_caja
+                    WHERE usuario_id = :uid AND estado = 'CERRADO'
+                    ORDER BY id DESC
+                    LIMIT 1
+                """),
+                {"uid": uid}
+            ).mappings().first()
+
+            cajas_res.append({
+                "caja_numero": idx,
+                "caja_codigo": f"Caja {idx}",
+                "usuario_id": uid,
+                "nombre_usuario": c["nombre_usuario"],
+                "nombre_completo": c["nombre_completo"],
+                "rol": c["rol_nombre"],
+                "en_funcion": False,
+                "estado": "SIN_INICIAR",
+                "turno_id": None,
+                "fecha_apertura": None,
+                "hora_apertura": None,
+                "monto_inicial": 0.0,
+                "total_efectivo": 0.0,
+                "total_qr": 0.0,
+                "total_transferencia": 0.0,
+                "total_recaudado": 0.0,
+                "saldo_esperado_efectivo": 0.0,
+                "cantidad_transacciones": 0,
+                "observacion_apertura": None,
+                "ultimo_cierre": ultimo_cierre["fecha_cierre"].isoformat() if ultimo_cierre and ultimo_cierre["fecha_cierre"] else None,
+                "ultimo_recaudado": float(ultimo_cierre["total_recaudado"] or 0) if ultimo_cierre else None,
+            })
+
+    # Métricas consolidadas del día en curso (todas las cajas)
+    totales_dia = db.execute(
+        text("""
+            SELECT
+                COUNT(DISTINCT COALESCE(grupo_comprobante, numero_recibo)) AS operaciones_hoy,
+                COALESCE(SUM(monto), 0) AS total_recaudado_hoy,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('EFECTIVO', 'EFECTIVO_BS') THEN monto ELSE 0 END), 0) AS total_efectivo_hoy,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) = 'QR' THEN monto ELSE 0 END), 0) AS total_qr_hoy,
+                COALESCE(SUM(CASE WHEN UPPER(metodo_pago) IN ('TRANSFERENCIA', 'BANCO') THEN monto ELSE 0 END), 0) AS total_transferencia_hoy
+            FROM sgetecba.pagos_estudiante
+            WHERE (fecha_pago = CURRENT_DATE OR creado_en::date = CURRENT_DATE)
+              AND estado = 'REGISTRADO'
+              AND eliminado_en IS NULL
+        """)
+    ).mappings().first()
+
+    return {
+        "cajas": cajas_res,
+        "resumen_global": {
+            "total_cajas": len(cajas_res),
+            "cajas_activas": cajas_activas_count,
+            "cajas_sin_iniciar": len(cajas_res) - cajas_activas_count,
+            "operaciones_hoy": int(totales_dia["operaciones_hoy"] or 0),
+            "total_recaudado_hoy": float(totales_dia["total_recaudado_hoy"] or 0),
+            "total_efectivo_hoy": float(totales_dia["total_efectivo_hoy"] or 0),
+            "total_qr_hoy": float(totales_dia["total_qr_hoy"] or 0),
+            "total_transferencia_hoy": float(totales_dia["total_transferencia_hoy"] or 0),
+        }
+    }
+
+
+@router.get("/auditoria-cobros")
+def auditoria_cobros_pagos(
+    cajero_id: Optional[int] = Query(default=None),
+    fecha_inicio: Optional[date] = Query(default=None),
+    fecha_fin: Optional[date] = Query(default=None),
+    filtro_temporal: Optional[str] = Query(default=None),  # 'hoy', 'semana', 'mes', 'personalizado', 'todos'
+    concepto: Optional[str] = Query(default=None),
+    metodo_pago: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Auditoría exhaustiva de todos los cobros y comprobantes registrados con filtros por caja/cajero,
+    período de tiempo rápido o personalizado, concepto y método de pago."""
+    # Normalizar parámetros si vienen como Query object
+    cajero_id = cajero_id if isinstance(cajero_id, int) else None
+    fecha_inicio = fecha_inicio if isinstance(fecha_inicio, date) else None
+    fecha_fin = fecha_fin if isinstance(fecha_fin, date) else None
+    filtro_temporal = str(filtro_temporal) if isinstance(filtro_temporal, str) else None
+    concepto = str(concepto) if isinstance(concepto, str) else None
+    metodo_pago = str(metodo_pago) if isinstance(metodo_pago, str) else None
+    search = str(search) if isinstance(search, str) else None
+    page = int(page) if isinstance(page, int) else 1
+    page_size = int(page_size) if isinstance(page_size, int) else 50
+
+    clauses = ["p.eliminado_en IS NULL", "p.estado = 'REGISTRADO'"]
+    params: dict = {
+        "limit": page_size,
+        "offset": (page - 1) * page_size,
+    }
+
+    # 1. Filtro por Cajero / Caja
+    if cajero_id:
+        clauses.append("(p.registrado_por_id = :cid OR tc.usuario_id = :cid)")
+        params["cid"] = cajero_id
+
+    # 2. Filtro Temporal
+    if filtro_temporal == "hoy":
+        clauses.append("(p.fecha_pago = CURRENT_DATE OR p.creado_en::date = CURRENT_DATE)")
+    elif filtro_temporal == "semana":
+        clauses.append("(p.fecha_pago >= date_trunc('week', CURRENT_DATE)::date OR p.creado_en >= date_trunc('week', CURRENT_DATE))")
+    elif filtro_temporal == "mes":
+        clauses.append("(p.fecha_pago >= date_trunc('month', CURRENT_DATE)::date OR p.creado_en >= date_trunc('month', CURRENT_DATE))")
+    elif filtro_temporal == "personalizado" or (fecha_inicio or fecha_fin):
+        if fecha_inicio:
+            clauses.append("(p.fecha_pago >= :f_ini OR p.creado_en::date >= :f_ini)")
+            params["f_ini"] = fecha_inicio
+        if fecha_fin:
+            clauses.append("(p.fecha_pago <= :f_fin OR p.creado_en::date <= :f_fin)")
+            params["f_fin"] = fecha_fin
+
+    # 3. Filtro por Concepto
+    if concepto and concepto.upper() != "TODOS":
+        clauses.append("p.concepto = :concepto")
+        params["concepto"] = concepto.upper().strip()
+
+    # 4. Filtro por Método de Pago
+    if metodo_pago and metodo_pago.upper() != "TODOS":
+        mp = metodo_pago.upper().strip()
+        if mp == "EFECTIVO":
+            clauses.append("UPPER(p.metodo_pago) IN ('EFECTIVO', 'EFECTIVO_BS')")
+        elif mp == "QR":
+            clauses.append("UPPER(p.metodo_pago) = 'QR'")
+        elif mp in ("TRANSFERENCIA", "BANCO"):
+            clauses.append("UPPER(p.metodo_pago) IN ('TRANSFERENCIA', 'BANCO')")
+        else:
+            clauses.append("UPPER(p.metodo_pago) = :mp")
+            params["mp"] = mp
+
+    # 5. Búsqueda por texto (Estudiante, CI, N° Recibo, Grupo Comprobante)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        clauses.append("""
+            (
+                e.nombre_completo ILIKE :search
+                OR e.cedula_identidad ILIKE :search
+                OR p.numero_recibo ILIKE :search
+                OR p.grupo_comprobante ILIKE :search
+            )
+        """)
+        params["search"] = term
+
+    where_sql = " AND ".join(clauses)
+
+    # Conteo total y sumatorias consolidadas con los filtros aplicados
+    totales_row = db.execute(
+        text(f"""
+            SELECT
+                COUNT(p.id) AS total_filas,
+                COUNT(DISTINCT COALESCE(p.grupo_comprobante, p.numero_recibo)) AS cantidad_operaciones,
+                COALESCE(SUM(p.monto), 0) AS suma_recaudado,
+                COALESCE(SUM(CASE WHEN UPPER(p.metodo_pago) IN ('EFECTIVO', 'EFECTIVO_BS') THEN p.monto ELSE 0 END), 0) AS suma_efectivo,
+                COALESCE(SUM(CASE WHEN UPPER(p.metodo_pago) = 'QR' THEN p.monto ELSE 0 END), 0) AS suma_qr,
+                COALESCE(SUM(CASE WHEN UPPER(p.metodo_pago) IN ('TRANSFERENCIA', 'BANCO') THEN p.monto ELSE 0 END), 0) AS suma_transferencia
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.turnos_caja tc ON tc.id = p.turno_caja_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = COALESCE(p.registrado_por_id, tc.usuario_id)
+            WHERE {where_sql}
+        """),
+        params
+    ).mappings().first()
+
+    total_count = int(totales_row["total_filas"] or 0)
+
+    # Detalle paginado de cobros
+    rows = db.execute(
+        text(f"""
+            SELECT
+                p.id,
+                p.numero_recibo,
+                p.grupo_comprobante,
+                p.concepto,
+                p.descripcion,
+                p.monto,
+                p.metodo_pago,
+                p.fecha_pago,
+                p.creado_en,
+                p.turno_caja_id,
+                p.observacion,
+                p.estado,
+                e.id AS estudiante_id,
+                e.nombre_completo AS estudiante_nombre,
+                e.cedula_identidad AS estudiante_ci,
+                COALESCE(c.nombre, 'Sin Carrera') AS carrera_nombre,
+                COALESCE(u.id, p.registrado_por_id) AS cajero_id,
+                COALESCE(u.nombre_completo, 'Operador de Cajas') AS cajero_nombre,
+                COALESCE(u.nombre_usuario, 'cajas') AS cajero_usuario
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.matriculaciones m ON m.id = p.matriculacion_id
+            LEFT JOIN sgetecba.carreras c ON c.id = m.carrera_id
+            LEFT JOIN sgetecba.turnos_caja tc ON tc.id = p.turno_caja_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = COALESCE(p.registrado_por_id, tc.usuario_id)
+            WHERE {where_sql}
+            ORDER BY p.creado_en DESC, p.id DESC
+            LIMIT :limit OFFSET :offset
+        """),
+        params
+    ).mappings().all()
+
+    items = []
+    for r in rows:
+        items.append({
+            "id": r["id"],
+            "numero_recibo": r["numero_recibo"],
+            "grupo_comprobante": r["grupo_comprobante"],
+            "concepto": r["concepto"],
+            "descripcion": r["descripcion"],
+            "monto": float(r["monto"] or 0),
+            "metodo_pago": r["metodo_pago"],
+            "fecha_pago": r["fecha_pago"].isoformat() if r["fecha_pago"] else None,
+            "hora": r["creado_en"].strftime("%H:%M:%S") if r["creado_en"] else None,
+            "creado_en": r["creado_en"].isoformat() if r["creado_en"] else None,
+            "turno_caja_id": r["turno_caja_id"],
+            "observacion": r["observacion"],
+            "estado": r["estado"],
+            "estudiante_id": r["estudiante_id"],
+            "estudiante_nombre": r["estudiante_nombre"],
+            "estudiante_ci": r["estudiante_ci"],
+            "carrera_nombre": r["carrera_nombre"],
+            "cajero_id": r["cajero_id"],
+            "cajero_nombre": r["cajero_nombre"],
+            "cajero_usuario": r["cajero_usuario"],
+        })
+
+    return {
+        "items": items,
+        "total": total_count,
+        "page": page,
+        "page_size": page_size,
+        "totales": {
+            "suma_recaudado": float(totales_row["suma_recaudado"] or 0),
+            "suma_efectivo": float(totales_row["suma_efectivo"] or 0),
+            "suma_qr": float(totales_row["suma_qr"] or 0),
+            "suma_transferencia": float(totales_row["suma_transferencia"] or 0),
+            "cantidad_operaciones": int(totales_row["cantidad_operaciones"] or 0),
+        }
+    }
+
+
 # ============================================================================
 # FINALIZACIÓN Y CIERRE DE GESTIÓN FINANCIERA (ADMIN CAJAS)
 # ============================================================================
@@ -3899,6 +4359,7 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     carreras_map = {}
     turnos_map = {}
     grupos_map = {}
+    distribucion_detallada_map = {}
 
     for row in planes_raw:
         m_plan = float(row["total_plan"] or 0)
@@ -3955,6 +4416,8 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 "total_deuda": 0.0,
                 "al_dia_count": 0,
                 "deudores_count": 0,
+                "abandono_count": 0,
+                "congelado_count": 0,
                 "porcentaje_cobranza": 0.0,
             }
         carreras_map[c_id]["total_estudiantes"] += 1
@@ -3963,7 +4426,11 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
         carreras_map[c_id]["total_deuda"] += m_saldo
         if es_concluido:
             carreras_map[c_id]["al_dia_count"] += 1
-        elif not es_abandono and not es_congelado:
+        elif es_abandono:
+            carreras_map[c_id]["abandono_count"] += 1
+        elif es_congelado:
+            carreras_map[c_id]["congelado_count"] += 1
+        else:
             carreras_map[c_id]["deudores_count"] += 1
 
         # Agrupación por Turno
@@ -3994,6 +4461,26 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
         grupos_map[g_codigo]["total_estudiantes"] += 1
         grupos_map[g_codigo]["total_recaudado"] += m_pagado
         grupos_map[g_codigo]["total_deuda"] += m_saldo
+
+        # Distribución detallada para informes PDF (Carrera + Turno + Grupo)
+        key_ctg = (c_nombre, t_nombre, g_codigo)
+        if key_ctg not in distribucion_detallada_map:
+            distribucion_detallada_map[key_ctg] = {
+                "carrera_nombre": c_nombre,
+                "turno_nombre": t_nombre,
+                "grupo_codigo": g_codigo,
+                "total": 0,
+                "inscritos": 0,
+                "abandonos": 0,
+                "congelados": 0,
+            }
+        distribucion_detallada_map[key_ctg]["total"] += 1
+        if es_abandono:
+            distribucion_detallada_map[key_ctg]["abandonos"] += 1
+        elif es_congelado:
+            distribucion_detallada_map[key_ctg]["congelados"] += 1
+        else:
+            distribucion_detallada_map[key_ctg]["inscritos"] += 1
 
     # Formatear y calcular porcentajes
     for c in carreras_map.values():
@@ -4053,6 +4540,7 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
         "resumen_carreras": resumen_carreras,
         "resumen_turnos": resumen_turnos,
         "resumen_grupos": resumen_grupos,
+        "resumen_distribucion_detallada": list(distribucion_detallada_map.values()),
         "deudores_snapshot": deudores_list,
     }
 
@@ -4336,6 +4824,119 @@ def verificar_deuda_estudiante(
     }
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# PDF EXPORTS — Cierre de Gestión
+# ═══════════════════════════════════════════════════════════════════════════════
 
 
+@router.get("/cierres-gestion/{periodo_id}/informe-ejecutivo-pdf")
+def exportar_informe_ejecutivo_cierre_pdf(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
+) -> Response:
+    """PDF Nº 1 — Informe Ejecutivo de Cierre con gráficos por carrera."""
+    datos = _calcular_resumen_gestion_periodo(db, periodo_id)
+    rg = datos["resumen_general"]
+
+    # Mapa de carreras
+    carreras_pdf = []
+    for c in datos.get("resumen_carreras", []):
+        inscritos = int(c.get("al_dia_count", 0)) + int(c.get("deudores_count", 0))
+        carreras_pdf.append({
+            "carrera_nombre": c.get("carrera_nombre", "—"),
+            "total": int(c.get("total_estudiantes", inscritos)),
+            "inscritos": inscritos,
+            "becados": 0,
+            "abandonos": int(c.get("abandono_count", 0)),
+            "congelados": int(c.get("congelado_count", 0)),
+            "total_plan": float(c.get("total_proyectado", 0)),
+            "total_pagado": float(c.get("total_recaudado", 0)),
+            "total_beca": 0.0,
+            "deuda_real": float(c.get("total_deuda", 0)),
+            "saldo": float(c.get("total_deuda", 0)),
+        })
+
+    # Distribución turno/grupo real por carrera
+    turnos_pdf = datos.get("resumen_distribucion_detallada", [])
+
+    total_inscriptos = int(rg.get("total_estudiantes_concluidos", 0)) + int(rg.get("total_estudiantes_con_deuda", 0))
+
+    adapted = {
+        "periodo": datos["periodo"],
+        "resumen_general": {
+            "total_estudiantes": int(rg.get("total_estudiantes_evaluados", 0)),
+            "total_inscriptos": total_inscriptos,
+            "total_abandonos": int(rg.get("total_estudiantes_abandono", 0)),
+            "total_congelados": int(rg.get("total_estudiantes_congelados", 0)),
+            "total_becados": 0,
+            "total_proyectado": float(rg.get("total_proyectado", 0)),
+            "total_ingresos_recaudados": float(rg.get("total_ingresos_recaudados", 0)),
+            "total_deuda_pendiente": float(rg.get("total_deuda_pendiente", 0)),
+            "total_becas_otorgadas": 0.0,
+            "porcentaje_cobranza": float(rg.get("porcentaje_cobranza", 0)),
+        },
+        "carreras": carreras_pdf,
+        "turnos_grupos": turnos_pdf,
+    }
+
+    pdf_bytes = generar_informe_ejecutivo_cierre_pdf(adapted)
+    filename = f"informe_cierre_{periodo_id}_{datetime.now().strftime('%Y%m%d')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/cierres-gestion/{periodo_id}/padron-deudores-pdf")
+def exportar_padron_deudores_pdf(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
+) -> Response:
+    """PDF Nº 2 — Padrón de deudores agrupado por carrera / turno / grupo."""
+    datos = _calcular_resumen_gestion_periodo(db, periodo_id)
+    rg = datos["resumen_general"]
+
+    deudores_raw = datos.get("deudores_snapshot", [])
+    deudores_pdf = []
+    for d in deudores_raw:
+        deudores_pdf.append({
+            "nombre_completo": d.get("nombre_completo", "—"),
+            "cedula_identidad": d.get("cedula_identidad", "—"),
+            "codigo_estudiante": d.get("codigo_estudiante", "—"),
+            "carrera_nombre": d.get("carrera_nombre", "—"),
+            "turno_nombre": d.get("turno_nombre", "—"),
+            "grupo_nombre": d.get("grupo_codigo") or "Sin Grupo",
+            "condicion": d.get("estado_academico", "REGULAR"),
+            "total_plan": float(d.get("total_plan", 0)),
+            "total_pagado": float(d.get("total_pagado", 0)),
+            "total_beca": float(d.get("total_beca", 0)),
+            "saldo": float(d.get("saldo", 0)),
+            "cuotas_pagadas": 0,
+            "cuotas_total": int(d.get("cuotas_adeudadas", 0)),
+            "ultimo_pago": d.get("ultimo_pago"),
+        })
+
+    total_inscriptos = int(rg.get("total_estudiantes_concluidos", 0)) + int(rg.get("total_estudiantes_con_deuda", 0))
+
+    datos_pdf = {
+        "periodo": datos["periodo"],
+        "resumen_general": {
+            "total_estudiantes": int(rg.get("total_estudiantes_evaluados", 0)),
+            "total_inscriptos": total_inscriptos,
+            "total_abandonos": int(rg.get("total_estudiantes_abandono", 0)),
+            "total_congelados": int(rg.get("total_estudiantes_congelados", 0)),
+        },
+        "deudores": deudores_pdf,
+    }
+
+    pdf_bytes = generar_padron_deudores_pdf(datos_pdf)
+    filename = f"padron_deudores_{periodo_id}_{datetime.now().strftime('%Y%m%d')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
