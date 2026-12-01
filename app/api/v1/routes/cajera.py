@@ -14,6 +14,7 @@ from app.crud.estudiantes_crud import _resolve_fotos
 from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
 from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
 from app.services.padron_deudores_pdf import generar_padron_deudores_pdf
+from app.services.reporte_cobros_cajera_pdf import generar_reporte_cobros_cajera_pdf
 
 router = APIRouter()
 
@@ -222,6 +223,34 @@ def _obtener_turno_caja_activo(db: Session, usuario_id: int) -> int | None:
         {"uid": usuario_id}
     ).first()
     return int(row[0]) if row else None
+
+
+def _require_turno_si_es_cajero(db: Session, current_user: dict) -> None:
+    """Lanza HTTP 400 si el usuario tiene rol CAJAS y no tiene turno ABIERTO."""
+    uid = current_user["user_id"]
+    rol_cod = str(current_user.get("role_code") or "").strip().upper()
+    if not rol_cod:
+        rol_cod = (
+            db.execute(
+                text(
+                    "SELECT r.codigo FROM sgetecba.usuario_roles ur "
+                    "JOIN sgetecba.roles r ON r.id = ur.rol_id "
+                    "WHERE ur.usuario_id = :uid LIMIT 1"
+                ),
+                {"uid": uid},
+            ).scalar_one_or_none()
+            or ""
+        ).upper()
+    if rol_cod == ROLE_CAJAS:
+        turno_id = _obtener_turno_caja_activo(db, uid)
+        if not turno_id:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Jornada no iniciada: Debes iniciar tu jornada de caja antes de "
+                    "registrar pagos u operaciones. Presiona «Iniciar Jornada / Abrir Caja» para continuar."
+                ),
+            )
 
 
 @router.get("/dashboard")
@@ -850,14 +879,29 @@ def registrar_pago_estudiante(
 
     estudiante = db.execute(
         text("""
-            SELECT id, nombre_completo, cedula_identidad
-            FROM sgetecba.estudiantes
-            WHERE id = :id AND eliminado_en IS NULL
+            SELECT e.id, e.nombre_completo, e.cedula_identidad, e.activo,
+                   COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
+                   COALESCE(ee.nombre, 'Activo') AS estado_estudiante_nombre
+            FROM sgetecba.estudiantes e
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE e.id = :id AND e.eliminado_en IS NULL
         """),
         {"id": payload.estudiante_id},
     ).mappings().first()
     if not estudiante:
         raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+
+    est_codigo = (estudiante.get("estado_estudiante_codigo") or "").upper()
+    est_activo = estudiante.get("activo")
+    if est_activo is False or est_codigo in ("ABANDONO", "RETIRADO", "INACTIVO", "SUSPENDIDO"):
+        nom_estado = estudiante.get("estado_estudiante_nombre") or est_codigo
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cobro no permitido: El estudiante se encuentra dado de baja (Estado: {nom_estado}). No cuenta con servicio académico activo.",
+        )
+
+    # Validar jornada de caja para cajeros
+    _require_turno_si_es_cajero(db, current_user)
 
     if payload.matriculacion_id is not None:
         matricula = db.execute(
@@ -1027,9 +1071,13 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
                 p.observacion, p.fecha_generacion,
                 e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
                 e.phone AS telefono, e.correo::text AS correo,
+                e.activo AS estudiante_activo,
+                COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
+                COALESCE(ee.nombre, 'Activo') AS estado_estudiante_nombre,
                 c.nombre AS carrera_nombre, pa.nombre AS periodo_nombre
             FROM sgetecba.planes_pago_estudiante p
             JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
             LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
             LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
             WHERE p.id = :id AND p.eliminado_en IS NULL
@@ -1236,6 +1284,7 @@ def aplicar_beca_plan(
     current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Aplica o actualiza la cobertura de beca sobre las cuotas/cargos del plan."""
+    _require_turno_si_es_cajero(db, current_user)
     plan = db.execute(
         text("""
             SELECT id, estudiante_id, matriculacion_id, carrera_id, total_plan, total_beca
@@ -1434,6 +1483,7 @@ def guardar_plan_pago(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
+    _require_turno_si_es_cajero(db, current_user)
     estudiante = db.execute(
         text("SELECT id FROM sgetecba.estudiantes WHERE id = :id AND eliminado_en IS NULL"),
         {"id": payload.estudiante_id},
@@ -1672,16 +1722,20 @@ def listar_planes_pago(
                 p.id, p.estudiante_id, p.matriculacion_id, p.total_plan,
                 p.total_pagado, p.total_beca, p.saldo, p.estado, p.fecha_generacion,
                 e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+                e.activo AS estudiante_activo,
+                COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
+                COALESCE(ee.nombre, 'Activo') AS estado_estudiante_nombre,
                 c.nombre AS carrera_nombre, pa.nombre AS periodo_nombre,
                 COUNT(i.id) AS total_items,
                 COUNT(i.id) FILTER (WHERE i.estado = 'PENDIENTE' OR i.estado = 'PARCIAL') AS items_pendientes
             FROM sgetecba.planes_pago_estudiante p
             JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
             LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
             LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
             LEFT JOIN sgetecba.plan_pago_items i ON i.plan_id = p.id
             WHERE {' AND '.join(where)}
-            GROUP BY p.id, e.id, c.nombre, pa.nombre
+            GROUP BY p.id, e.id, ee.codigo, ee.nombre, c.nombre, pa.nombre
             ORDER BY p.fecha_generacion DESC, p.id DESC
         """),
         params,
@@ -1719,14 +1773,32 @@ def pagar_items_plan(
 ) -> dict:
     plan = db.execute(
         text("""
-            SELECT id, estudiante_id, matriculacion_id, total_plan, total_beca
-            FROM sgetecba.planes_pago_estudiante
-            WHERE id = :id AND eliminado_en IS NULL
+            SELECT p.id, p.estudiante_id, p.matriculacion_id, p.total_plan, p.total_beca,
+                   e.activo AS estudiante_activo,
+                   COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
+                   COALESCE(ee.nombre, 'Activo') AS estado_estudiante_nombre
+            FROM sgetecba.planes_pago_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE p.id = :id AND p.eliminado_en IS NULL
         """),
         {"id": plan_id},
     ).mappings().first()
     if not plan:
         raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    # Validar si el estudiante está en estado de abandono / inactivo / retirado
+    est_codigo = (plan.get("estado_estudiante_codigo") or "").upper()
+    est_activo = plan.get("estudiante_activo")
+    if est_activo is False or est_codigo in ("ABANDONO", "RETIRADO", "INACTIVO", "SUSPENDIDO"):
+        nom_estado = plan.get("estado_estudiante_nombre") or est_codigo
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cobro no permitido: El estudiante se encuentra dado de baja (Estado: {nom_estado}). No cuenta con servicio académico activo.",
+        )
+
+    # Validar jornada de caja para cajeros
+    _require_turno_si_es_cajero(db, current_user)
 
     montos = {int(p.item_id): float(p.monto) for p in payload.items}
     item_ids = list(montos.keys())
@@ -1952,6 +2024,9 @@ def agregar_cargo_a_plan(
     if not plan:
         raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
 
+    # Validar jornada de caja para cajeros
+    _require_turno_si_es_cajero(db, current_user)
+
     max_orden = db.execute(
         text("SELECT COALESCE(MAX(orden), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
         {"pid": plan_id}
@@ -2113,6 +2188,8 @@ def obtener_o_crear_plan_estudiante(
     if plan:
         return {"plan_id": plan["id"], "creado": False}
 
+    _require_turno_si_es_cajero(db, current_user)
+
     mat = db.execute(
         text("""
             SELECT m.id AS matriculacion_id, m.carrera_id, m.periodo_academico_id
@@ -2180,9 +2257,10 @@ def historial_pagos_plan(
 def eliminar_pagos_anticipos_estudiante(
     estudiante_id: int,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Elimina todos los pagos previos / anticipos de un estudiante para evitar que alteren el plan de pagos."""
+    _require_turno_si_es_cajero(db, current_user)
     # 1. Soft-delete all active payments for this student
     updated = db.execute(
         text("""
@@ -2244,9 +2322,10 @@ def eliminar_pagos_anticipos_estudiante(
 def eliminar_anticipo_plan(
     plan_id: int,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Elimina el anticipo aplicado a un plan de pagos y restablece el saldo limpio."""
+    _require_turno_si_es_cajero(db, current_user)
     plan = db.execute(
         text("""
             SELECT id, estudiante_id, anticipo_aplicado, total_plan, total_pagado, total_beca
@@ -2315,9 +2394,10 @@ def eliminar_anticipo_plan(
 def eliminar_pago_individual(
     pago_id: int,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Elimina un pago o anticipo específico y recalcula el plan correspondiente si correspondía a un ítem."""
+    _require_turno_si_es_cajero(db, current_user)
     pago = db.execute(
         text("""
             SELECT id, estudiante_id, plan_item_id, monto, numero_recibo
@@ -2401,9 +2481,10 @@ def eliminar_pago_individual(
 def eliminar_plan_pago(
     plan_id: int,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Elimina completamente un plan de pagos y sus pagos asociados."""
+    _require_turno_si_es_cajero(db, current_user)
     plan = db.execute(
         text("SELECT id, estudiante_id FROM sgetecba.planes_pago_estudiante WHERE id = :id AND eliminado_en IS NULL"),
         {"id": plan_id},
@@ -2649,8 +2730,9 @@ def descargar_plan_pago_pdf(
 def registrar_cobro(
     payload: RegistrarCobroPayload,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+    current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> ComprobanteCobroResponse:
+    _require_turno_si_es_cajero(db, current_user)
     # 1. Obtener datos del estudiante y carrera
     estudiante = db.execute(
         text("SELECT nombre_completo, cedula_identidad FROM sgetecba.estudiantes WHERE id = :id"),
@@ -2881,8 +2963,9 @@ def reporte_morosidad(
     modalidad: Optional[str] = Query(default=None, description="SEMESTRAL, ANUAL, MODULAR"),
     mes: Optional[int] = Query(default=None, ge=1, le=12),
     anio: Optional[int] = Query(default=None),
-    nivel_atraso: Optional[str] = Query(default=None, description="LEVE (1), MEDIA (2), SEVERA (3+)"),
-    estado_pago: Optional[str] = Query(default=None, description="MOROSO, AL_DIA, PENDIENTE, TODOS"),
+    nivel_atraso: Optional[str] = Query(default=None, description="LEVE (1), MEDIA (2), SEVERA (3+), ABANDONO, CONGELADO"),
+    estado_pago: Optional[str] = Query(default=None, description="MOROSO, AL_DIA, PENDIENTE, ABANDONO, CONGELADO, TODOS"),
+    estado_academico: Optional[str] = Query(default=None, description="TODOS, REGULARES, ABANDONO, CONGELADO"),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
@@ -2912,7 +2995,9 @@ def reporte_morosidad(
             p.total_pagado,
             p.saldo,
             p.estado AS estado_plan,
-            ee.nombre AS estado_estudiante,
+            e.activo AS estudiante_activo,
+            COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
+            COALESCE(ee.nombre, 'Activo') AS estado_estudiante,
             COUNT(i.id) FILTER (
                 WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
                   AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
@@ -2974,11 +3059,11 @@ def reporte_morosidad(
 
     sql += """
         GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
-                 e.apoderado_telefono, e.referencia_telefono,
+                 e.apoderado_telefono, e.referencia_telefono, e.activo,
                  c.id, c.nombre, t.id, t.nombre, g.id, g.nombre,
                  pa.id, pa.nombre, pa.codigo, ma.nombre,
                  p.id, p.total_plan, p.total_pagado, p.saldo, p.estado,
-                 ee.nombre
+                 ee.codigo, ee.nombre
     """
 
     # Filtrar solo morosos si se solicita explícitamente
@@ -3043,27 +3128,59 @@ def reporte_morosidad(
             if not cumple_fecha:
                 continue
 
-        # Clasificación del estado de pago
-        if vencidas == 0 and saldo_val <= 0:
+        # Clasificación del estado académico y de pago
+        est_cod = (r["estado_estudiante_codigo"] or "").upper()
+        est_nom = r["estado_estudiante"] or "Activo"
+        est_act = r["estudiante_activo"]
+
+        es_abandono = (est_act is False) or (est_cod in ("ABANDONO", "RETIRADO", "INACTIVO", "SUSPENDIDO"))
+        es_congelado = (est_cod == "CONGELADO")
+
+        if es_abandono:
+            estado_calc = "ABANDONO"
+            cat = "ABANDONO"
+            cat_label = f"Retirado / Abandono ({est_nom})"
+            condicion_academica = "ABANDONO"
+        elif es_congelado:
+            estado_calc = "CONGELADO"
+            cat = "CONGELADO"
+            cat_label = "Matrícula Congelada"
+            condicion_academica = "CONGELADO"
+        elif vencidas == 0 and saldo_val <= 0:
             estado_calc = "AL_DIA"
             cat = "AL_DIA"
             cat_label = "Al día (Concluido)"
+            condicion_academica = "REGULAR"
         elif vencidas == 0 and saldo_val > 0:
             estado_calc = "PENDIENTE"
             cat = "PENDIENTE"
             cat_label = "Pendiente (sin mora)"
+            condicion_academica = "REGULAR"
         elif vencidas == 1:
             estado_calc = "MOROSO"
             cat = "LEVE"
             cat_label = "1 Mes (Leve)"
+            condicion_academica = "REGULAR"
         elif vencidas == 2:
             estado_calc = "MOROSO"
             cat = "MEDIA"
             cat_label = "2 Meses (Media)"
+            condicion_academica = "REGULAR"
         else:
             estado_calc = "MOROSO"
             cat = "SEVERA"
             cat_label = "3+ Meses (Crítica)"
+            condicion_academica = "REGULAR"
+
+        # Filtro por estado_academico
+        if estado_academico:
+            ea = estado_academico.upper()
+            if ea == "REGULARES" and (es_abandono or es_congelado):
+                continue
+            elif ea == "ABANDONO" and not es_abandono:
+                continue
+            elif ea == "CONGELADO" and not es_congelado:
+                continue
 
         if nivel_atraso and nivel_atraso.upper() != cat:
             continue
@@ -3077,7 +3194,12 @@ def reporte_morosidad(
                 continue
             elif ep == "PENDIENTE" and estado_calc != "PENDIENTE":
                 continue
+            elif ep == "ABANDONO" and estado_calc != "ABANDONO":
+                continue
+            elif ep == "CONGELADO" and estado_calc != "CONGELADO":
+                continue
 
+        # Solo computar en mora activa exigible si NO es abandono ni congelado
         if estado_calc == "MOROSO":
             total_deuda_general += monto_mora
 
@@ -3108,7 +3230,12 @@ def reporte_morosidad(
             "nivel_atraso": cat,
             "nivel_atraso_label": cat_label,
             "estado_pago": estado_calc,
-            "estado_estudiante": r["estado_estudiante"] or "—",
+            "estado_estudiante": est_nom,
+            "estado_estudiante_codigo": est_cod,
+            "estudiante_activo": est_act,
+            "condicion_academica": condicion_academica,
+            "es_baja": es_abandono,
+            "es_congelado": es_congelado,
             "cuotas_detalle": items_mora if vencidas > 0 else [],
         }
 
@@ -3121,7 +3248,7 @@ def reporte_morosidad(
     turnos_map: dict[str, dict] = {}
     grupos_map: dict[str, dict] = {}
     periodos_map: dict[str, dict] = {}
-    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0, "AL_DIA": 0, "PENDIENTE": 0}
+    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0, "AL_DIA": 0, "PENDIENTE": 0, "ABANDONO": 0, "CONGELADO": 0}
 
     for it in items:
         # Por Carrera
@@ -3216,12 +3343,16 @@ def reporte_morosidad(
         niveles_mora[it["nivel_atraso"]] = niveles_mora.get(it["nivel_atraso"], 0) + 1
 
     morosos_count = niveles_mora["LEVE"] + niveles_mora["MEDIA"] + niveles_mora["SEVERA"]
+    abandonos_count = niveles_mora["ABANDONO"]
+    congelados_count = niveles_mora["CONGELADO"]
 
     return {
         "total_estudiantes": len(items),
         "total_estudiantes_mora": morosos_count,
         "total_estudiantes_al_dia": niveles_mora["AL_DIA"],
         "total_estudiantes_pendientes": niveles_mora["PENDIENTE"],
+        "total_estudiantes_abandonos": abandonos_count,
+        "total_estudiantes_congelados": congelados_count,
         "total_monto_mora": total_deuda_general,
         "total_plan_global": total_plan_global,
         "total_pagado_global": total_pagado_global,
@@ -4934,6 +5065,249 @@ def exportar_padron_deudores_pdf(
 
     pdf_bytes = generar_padron_deudores_pdf(datos_pdf)
     filename = f"padron_deudores_{periodo_id}_{datetime.now().strftime('%Y%m%d')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PANEL DE CONTROL CAJERA — solo los cobros del operador logueado
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_CAJERA_PANEL_ROLES = (ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS)
+
+
+def _query_cobros_cajera(db: Session, uid: int, fecha_inicio: date, fecha_fin: date) -> list:
+    """Devuelve la lista de pagos registrados por el operador en el rango de fechas dado."""
+    rows = db.execute(
+        text("""
+            SELECT
+                p.id,
+                p.numero_recibo,
+                p.fecha_pago,
+                p.monto,
+                p.metodo_pago,
+                p.concepto,
+                p.estado,
+                p.creado_en AT TIME ZONE 'UTC' AS creado_en,
+                e.nombre_completo,
+                e.cedula_identidad,
+                COALESCE(c1.nombre, c2.nombre, 'General') AS carrera_nombre
+            FROM sgetecba.pagos_estudiante p
+            JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.matriculaciones m  ON m.id = p.matriculacion_id
+            LEFT JOIN sgetecba.carreras c1         ON c1.id = m.carrera_id
+            LEFT JOIN sgetecba.plan_pago_items ppi ON ppi.id = p.plan_item_id
+            LEFT JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+            LEFT JOIN sgetecba.carreras c2         ON c2.id = ppe.carrera_id
+            WHERE p.registrado_por_id = :uid
+              AND p.eliminado_en IS NULL
+              AND p.estado != 'ANULADO'
+              AND (
+                    p.fecha_pago BETWEEN :fi AND :ff
+                    OR DATE(p.creado_en AT TIME ZONE 'UTC') BETWEEN :fi AND :ff
+              )
+            ORDER BY p.creado_en DESC
+        """),
+        {"uid": uid, "fi": fecha_inicio, "ff": fecha_fin},
+    ).fetchall()
+    return [dict(r._mapping) for r in rows]
+
+
+def _resumen_cobros(pagos: list) -> dict:
+    total = sum(float(p["monto"]) for p in pagos)
+    efectivo = sum(float(p["monto"]) for p in pagos if (p["metodo_pago"] or "").upper() == "EFECTIVO")
+    qr = sum(float(p["monto"]) for p in pagos if (p["metodo_pago"] or "").upper() in ("QR", "QR CODE"))
+    transferencia = sum(float(p["monto"]) for p in pagos if (p["metodo_pago"] or "").upper() == "TRANSFERENCIA")
+    otros = total - efectivo - qr - transferencia
+    return {
+        "total_cobrado": total,
+        "efectivo": efectivo,
+        "qr": qr,
+        "transferencia": transferencia,
+        "otros": max(otros, 0),
+        "cantidad_recibos": len(pagos),
+    }
+
+
+@router.get("/mi-panel")
+def get_mi_panel_cajera(
+    fecha: Optional[str] = Query(default=None, description="Fecha en formato YYYY-MM-DD (default: hoy)"),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*_CAJERA_PANEL_ROLES)),
+):
+    """Panel de Control del Cajero — cobros del operador para la fecha indicada (default: hoy)."""
+    uid = current_user["user_id"]
+    hoy = date.today()
+    try:
+        fecha_sel = date.fromisoformat(fecha) if fecha else hoy
+    except ValueError:
+        fecha_sel = hoy
+
+    pagos_raw = _query_cobros_cajera(db, uid, fecha_sel, fecha_sel)
+
+    # Serializar datetimes
+    pagos = []
+    for p in pagos_raw:
+        pagos.append({
+            "id": p["id"],
+            "numero_recibo": p["numero_recibo"],
+            "fecha_pago": p["fecha_pago"].isoformat() if p["fecha_pago"] else None,
+            "creado_en": p["creado_en"].isoformat() if p["creado_en"] else None,
+            "monto": float(p["monto"]),
+            "metodo_pago": p["metodo_pago"] or "—",
+            "concepto": p["concepto"] or "—",
+            "estado": p["estado"] or "—",
+            "nombre_completo": p["nombre_completo"],
+            "cedula_identidad": p["cedula_identidad"] or "—",
+            "carrera_nombre": p["carrera_nombre"],
+        })
+
+    resumen = _resumen_cobros(pagos_raw)
+    nombre_cajera = _nombre_usuario(db, uid)
+
+    return {
+        "fecha": fecha_sel.isoformat(),
+        "es_hoy": fecha_sel == hoy,
+        "cajera": nombre_cajera,
+        "resumen": resumen,
+        "pagos": pagos,
+    }
+
+
+@router.get("/mis-reportes")
+def get_mis_reportes_cajera(
+    tipo_filtro: str = Query(default="diario", description="diario | semanal | personalizado"),
+    fecha_inicio: Optional[str] = Query(default=None),
+    fecha_fin: Optional[str] = Query(default=None),
+    metodo_pago: Optional[str] = Query(default=None, description="EFECTIVO | QR | TRANSFERENCIA"),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*_CAJERA_PANEL_ROLES)),
+):
+    """Reporte de cobros del cajero por período (diario, semanal, personalizado)."""
+    from datetime import timedelta
+    uid = current_user["user_id"]
+    hoy = date.today()
+
+    if tipo_filtro == "semanal":
+        fi = hoy - timedelta(days=hoy.weekday())   # lunes de esta semana
+        ff = hoy
+    elif tipo_filtro == "personalizado" and fecha_inicio and fecha_fin:
+        try:
+            fi = date.fromisoformat(fecha_inicio)
+            ff = date.fromisoformat(fecha_fin)
+        except ValueError:
+            fi = ff = hoy
+    else:
+        # diario
+        try:
+            fi = ff = date.fromisoformat(fecha_inicio) if fecha_inicio else hoy
+        except ValueError:
+            fi = ff = hoy
+
+    pagos_raw = _query_cobros_cajera(db, uid, fi, ff)
+
+    # Filtrar por método de pago si se indicó
+    if metodo_pago:
+        mp_upper = metodo_pago.upper()
+        pagos_raw = [p for p in pagos_raw if (p["metodo_pago"] or "").upper() == mp_upper]
+
+    pagos = []
+    for p in pagos_raw:
+        pagos.append({
+            "id": p["id"],
+            "numero_recibo": p["numero_recibo"],
+            "fecha_pago": p["fecha_pago"].isoformat() if p["fecha_pago"] else None,
+            "creado_en": p["creado_en"].isoformat() if p["creado_en"] else None,
+            "monto": float(p["monto"]),
+            "metodo_pago": p["metodo_pago"] or "—",
+            "concepto": p["concepto"] or "—",
+            "estado": p["estado"] or "—",
+            "nombre_completo": p["nombre_completo"],
+            "cedula_identidad": p["cedula_identidad"] or "—",
+            "carrera_nombre": p["carrera_nombre"],
+        })
+
+    resumen = _resumen_cobros(pagos_raw)
+    nombre_cajera = _nombre_usuario(db, uid)
+
+    return {
+        "tipo_filtro": tipo_filtro,
+        "fecha_inicio": fi.isoformat(),
+        "fecha_fin": ff.isoformat(),
+        "cajera": nombre_cajera,
+        "resumen": resumen,
+        "pagos": pagos,
+    }
+
+
+@router.get("/mis-reportes/exportar-pdf")
+def exportar_mis_reportes_cajera_pdf(
+    tipo_filtro: str = Query(default="diario"),
+    fecha_inicio: Optional[str] = Query(default=None),
+    fecha_fin: Optional[str] = Query(default=None),
+    metodo_pago: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*_CAJERA_PANEL_ROLES)),
+) -> Response:
+    """Genera y descarga el reporte de cobros de caja en PDF."""
+    from datetime import timedelta
+    uid = current_user["user_id"]
+    hoy = date.today()
+
+    if tipo_filtro == "semanal":
+        fi = hoy - timedelta(days=hoy.weekday())
+        ff = hoy
+    elif tipo_filtro == "personalizado" and fecha_inicio and fecha_fin:
+        try:
+            fi = date.fromisoformat(fecha_inicio)
+            ff = date.fromisoformat(fecha_fin)
+        except ValueError:
+            fi = ff = hoy
+    else:
+        try:
+            fi = ff = date.fromisoformat(fecha_inicio) if fecha_inicio else hoy
+        except ValueError:
+            fi = ff = hoy
+
+    pagos_raw = _query_cobros_cajera(db, uid, fi, ff)
+    if metodo_pago:
+        mp_upper = metodo_pago.upper()
+        pagos_raw = [p for p in pagos_raw if (p["metodo_pago"] or "").upper() == mp_upper]
+
+    nombre_cajera = _nombre_usuario(db, uid)
+    resumen = _resumen_cobros(pagos_raw)
+
+    pagos_pdf = []
+    for p in pagos_raw:
+        pagos_pdf.append({
+            "id": p["id"],
+            "numero_recibo": p["numero_recibo"],
+            "fecha_pago": p["fecha_pago"].isoformat() if p["fecha_pago"] else None,
+            "creado_en": p["creado_en"].isoformat() if p["creado_en"] else None,
+            "monto": float(p["monto"]),
+            "metodo_pago": p["metodo_pago"] or "—",
+            "concepto": p["concepto"] or "—",
+            "estado": p["estado"] or "—",
+            "nombre_completo": p["nombre_completo"],
+            "cedula_identidad": p["cedula_identidad"] or "—",
+            "carrera_nombre": p["carrera_nombre"],
+        })
+
+    datos_pdf = {
+        "cajera": nombre_cajera,
+        "tipo_filtro": tipo_filtro,
+        "fecha_inicio": fi.isoformat(),
+        "fecha_fin": ff.isoformat(),
+        "generado_en": datetime.now().isoformat(),
+        "resumen": resumen,
+        "pagos": pagos_pdf,
+    }
+
+    pdf_bytes = generar_reporte_cobros_cajera_pdf(datos_pdf)
+    filename = f"reporte_cobros_{fi.strftime('%Y%m%d')}_{ff.strftime('%Y%m%d')}.pdf"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
