@@ -587,6 +587,8 @@ def _limpiar_dependencias_periodo(db: Session, periodo_id: int) -> None:
         {"id": periodo_id},
     )
     db.execute(text("DELETE FROM sgetecba.ofertas_asignaturas WHERE periodo_academico_id = :id"), {"id": periodo_id})
+    db.execute(text("DELETE FROM sgetecba.cierres_gestion_caja WHERE periodo_academico_id = :id"), {"id": periodo_id})
+    db.execute(text("UPDATE sgetecba.becas_estudiante SET periodo_academico_id = NULL WHERE periodo_academico_id = :id"), {"id": periodo_id})
 
 
 @router.delete("/limpiar-todos", status_code=status.HTTP_200_OK)

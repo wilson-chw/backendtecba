@@ -4619,7 +4619,7 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     """).bindparams(bindparam("pids", expanding=True))
     extra_por_estudiante = {
         int(row["estudiante_id"]): float(row["total_extra"] or 0)
-        for row in db.execute(extra_ant_stmt, {"pids": p_ids}).mappings().all()
+        for row in db.execute(extra_ant_stmt, {"pids": [periodo_id]}).mappings().all()
     }
 
     carreras_map = {}

@@ -35,6 +35,7 @@ from app.api.v1.routes import (
     usuarios,
     reportes,
     cajera,
+    notas_finales,
 )
 
 api_router = APIRouter()
@@ -72,3 +73,4 @@ api_router.include_router(matriculas.router,                  prefix="/matricula
 api_router.include_router(turnos.router,                      prefix="/turnos",                      tags=["Turnos"])
 api_router.include_router(parametros_institucionales.router,  prefix="/parametros-institucionales",  tags=["ParametrosInstitucionales"])
 api_router.include_router(cajera.router,                      prefix="/cajera",                      tags=["Cajera"])
+api_router.include_router(notas_finales.router,               prefix="/notas-finales",               tags=["NotasFinales"])

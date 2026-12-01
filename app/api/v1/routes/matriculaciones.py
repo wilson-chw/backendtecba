@@ -1430,6 +1430,11 @@ def limpiar_todas_matriculaciones(
 
     # Borrar en orden de dependencias (hijos primero). faltas y calificaciones
     # tienen FK RESTRICT contra inscripciones, así que deben salir antes.
+    # También limpiamos planes de pago vinculados para evitar colisión en ux_plan_pago_activo
+    # cuando ON DELETE SET NULL intenta dejar múltiples planes con matriculacion_id = NULL.
+    db.execute(text("DELETE FROM sgetecba.pagos_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.plan_pago_items"))
+    db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante"))
     db.execute(text("DELETE FROM sgetecba.faltas"))
     db.execute(text("DELETE FROM sgetecba.calificaciones"))
     db.execute(text("DELETE FROM sgetecba.detalle_asistencia"))
