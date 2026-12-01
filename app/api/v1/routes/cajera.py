@@ -4544,6 +4544,7 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 COALESCE(g_m.codigo, g_e.codigo, 'Sin Grupo') as grupo_codigo,
                 COALESCE(ppe.total_plan, 0) as total_plan,
                 COALESCE(ppe.total_pagado, 0) as total_pagado,
+                COALESCE(ppe.total_beca, 0) as total_beca,
                 COALESCE(ppe.saldo, 0) as saldo,
                 COALESCE(ppe.estado, 'ACTIVO') as plan_estado
             FROM sgetecba.planes_pago_estudiante ppe
@@ -4580,6 +4581,15 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     total_ingresos = 0.0
     total_proyectado = 0.0
     total_deuda = 0.0
+    total_becas_acum = 0.0
+    becados_count = 0
+
+    becados_activos_set = {
+        int(r[0])
+        for r in db.execute(
+            text("SELECT DISTINCT estudiante_id FROM sgetecba.becas_estudiante WHERE activo = true AND eliminado_en IS NULL")
+        ).all()
+    }
 
     concluidos_count = 0
     con_deuda_count = 0
@@ -4631,10 +4641,15 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
         m_plan = float(row["total_plan"] or 0)
         m_pagado = float(row["total_pagado"] or 0)
         m_saldo = float(row["saldo"] or 0)
+        m_beca = float(row.get("total_beca") or 0)
+        es_becado = m_beca > 0 or int(row["estudiante_id"]) in becados_activos_set
 
         total_ingresos += m_pagado
         total_proyectado += m_plan
         total_deuda += m_saldo
+        total_becas_acum += m_beca
+        if es_becado:
+            becados_count += 1
 
         estado_est = str(row["estado_estudiante_codigo"] or "").upper()
         plan_est = str(row["plan_estado"] or "").upper()
@@ -4794,6 +4809,8 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
             "total_ingresos_recaudados": round(total_ingresos, 2),
             "total_proyectado": round(total_proyectado, 2),
             "total_deuda_pendiente": round(total_deuda, 2),
+            "total_becados": becados_count,
+            "total_becas_otorgadas": round(total_becas_acum, 2),
             "porcentaje_cobranza": pct_cobranza_global,
             "total_estudiantes_evaluados": len(planes_raw),
             "total_estudiantes_concluidos": concluidos_count,
@@ -5135,11 +5152,11 @@ def exportar_informe_ejecutivo_cierre_pdf(
             "total_inscriptos": total_inscriptos,
             "total_abandonos": int(rg.get("total_estudiantes_abandono", 0)),
             "total_congelados": int(rg.get("total_estudiantes_congelados", 0)),
-            "total_becados": 0,
+            "total_becados": int(rg.get("total_becados", 0)),
             "total_proyectado": float(rg.get("total_proyectado", 0)),
             "total_ingresos_recaudados": float(rg.get("total_ingresos_recaudados", 0)),
             "total_deuda_pendiente": float(rg.get("total_deuda_pendiente", 0)),
-            "total_becas_otorgadas": 0.0,
+            "total_becas_otorgadas": float(rg.get("total_becas_otorgadas", 0)),
             "porcentaje_cobranza": float(rg.get("porcentaje_cobranza", 0)),
         },
         "carreras": carreras_pdf,
