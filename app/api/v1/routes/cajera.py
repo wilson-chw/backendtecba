@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
+from app.core.roles import ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
 from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
 from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
@@ -388,6 +388,41 @@ def dashboard_caja(
     total_becas_acum = 0.0
     planes_count = 0
 
+    # Pagos cobrados durante las fechas de los períodos seleccionados correspondientes a planes de gestiones anteriores
+    # Agrupados por estudiante para desglosar en tabla por carrera y modal de detalle
+    extra_ant_stmt = text("""
+        SELECT ppe.estudiante_id, COALESCE(SUM(pg.monto), 0) AS total_extra
+        FROM sgetecba.pagos_estudiante pg
+        JOIN sgetecba.plan_pago_items ppi ON ppi.id = pg.plan_item_id
+        JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+        LEFT JOIN sgetecba.cierres_gestion_caja cgc ON cgc.periodo_academico_id = ppe.periodo_academico_id
+        WHERE pg.eliminado_en IS NULL
+          AND pg.estado = 'REGISTRADO'
+          AND ppe.eliminado_en IS NULL
+          AND (ppe.periodo_academico_id IS NULL OR ppe.periodo_academico_id NOT IN :pids)
+          AND (cgc.fecha_cierre IS NULL OR pg.fecha_pago >= cgc.fecha_cierre::date)
+          AND EXISTS (
+              SELECT 1
+              FROM sgetecba.matriculaciones m
+              WHERE m.estudiante_id = ppe.estudiante_id
+                AND m.periodo_academico_id IN :pids
+                AND m.eliminado_en IS NULL
+          )
+          AND EXISTS (
+              SELECT 1
+              FROM sgetecba.periodos_academicos pa
+              WHERE pa.id IN :pids
+                AND pa.fecha_inicio IS NOT NULL
+                AND pg.fecha_pago >= pa.fecha_inicio
+                AND (pa.fecha_fin IS NULL OR pg.fecha_pago <= pa.fecha_fin)
+          )
+        GROUP BY ppe.estudiante_id
+    """).bindparams(bindparam("pids", expanding=True))
+    extra_por_estudiante = {
+        int(row["estudiante_id"]): float(row["total_extra"] or 0)
+        for row in db.execute(extra_ant_stmt, {"pids": p_ids}).mappings().all()
+    }
+
     carreras_map = {}
 
     for r in detalle_rows:
@@ -443,6 +478,7 @@ def dashboard_caja(
                 "planes": 0,
                 "total_plan": 0.0,
                 "total_pagado": 0.0,
+                "ingreso_extra": 0.0,
                 "total_beca": 0.0,
                 "saldo": 0.0,
             }
@@ -464,7 +500,9 @@ def dashboard_caja(
         if plan_id:
             c_entry["planes"] += 1
             c_entry["total_plan"] += t_plan
+        t_extra = extra_por_estudiante.get(eid, 0.0)
         c_entry["total_pagado"] += t_pagado
+        c_entry["ingreso_extra"] += t_extra
         c_entry["total_beca"] += t_beca
 
         estudiantes_detalle.append({
@@ -473,6 +511,7 @@ def dashboard_caja(
             "cedula_identidad": r["cedula_identidad"],
             "codigo_estudiante": r["codigo_estudiante"],
             "estado_estudiante": st_code,
+            "ingreso_extra": t_extra,
             "estado_nombre": r["estado_nombre"],
             "carrera_id": cid if cid != 0 else None,
             "carrera_nombre": cname,
@@ -578,6 +617,9 @@ def dashboard_caja(
         for r in ultimos_cobros_rows
     ]
 
+    recaudado_gestiones_anteriores = sum(extra_por_estudiante.values())
+    total_pagado_acum += recaudado_gestiones_anteriores
+
     total_becados = becados_social_count + becados_institucional_count
 
     return {
@@ -593,6 +635,7 @@ def dashboard_caja(
         "planes": planes_count,
         "total_plan": total_plan_acum,
         "total_pagado": total_pagado_acum,
+        "recaudado_gestiones_anteriores": recaudado_gestiones_anteriores,
         "saldo": saldo_real_acum,  # Deuda Real Activa
         "total_beca": total_becas_acum,
         "composicion": {
@@ -1024,11 +1067,26 @@ def registrar_pago_estudiante(
 @router.get("/pagos", response_model=List[PagoEstudianteRead])
 def listar_pagos_estudiante(
     estudiante_id: int = Query(...),
+    solo_disponibles: bool = Query(default=False, description="Solo anticipos libres posteriores al último plan"),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> List[PagoEstudianteRead]:
+    extra_filter = ""
+    if solo_disponibles:
+        extra_filter = """
+              AND p.plan_item_id IS NULL
+              AND p.estado = 'REGISTRADO'
+              AND p.creado_en > COALESCE(
+                  (
+                      SELECT MAX(ppe.fecha_generacion)
+                      FROM sgetecba.planes_pago_estudiante ppe
+                      WHERE ppe.estudiante_id = :eid AND ppe.eliminado_en IS NULL
+                  ),
+                  '1900-01-01'::timestamp
+              )
+        """
     rows = db.execute(
-        text("""
+        text(f"""
             SELECT
                 p.id, p.estudiante_id, p.matriculacion_id, p.concepto, p.descripcion,
                 p.monto, p.metodo_pago, p.numero_recibo, p.fecha_pago, p.estado,
@@ -1036,6 +1094,7 @@ def listar_pagos_estudiante(
             FROM sgetecba.pagos_estudiante p
             LEFT JOIN sgetecba.usuarios u ON u.id = p.registrado_por_id
             WHERE p.estudiante_id = :eid AND p.eliminado_en IS NULL
+            {extra_filter}
             ORDER BY p.fecha_pago DESC, p.id DESC
         """),
         {"eid": estudiante_id},
@@ -1108,6 +1167,38 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
             "monto_beca": float(item["monto_beca"] or 0),
         }
         for item in items
+    ]
+    otros_planes = db.execute(
+        text("""
+            SELECT p.id, p.periodo_academico_id,
+                   COALESCE(pa.nombre, 'Sin período') AS periodo_nombre,
+                   COALESCE(pa.actual, false) AS periodo_actual,
+                   COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+                   COALESCE(p.total_plan, 0) AS total_plan,
+                   COALESCE(p.total_pagado, 0) AS total_pagado,
+                   COALESCE(p.saldo, 0) AS saldo,
+                   COALESCE(p.estado, 'PENDIENTE') AS estado
+            FROM sgetecba.planes_pago_estudiante p
+            LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
+            LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+            WHERE p.estudiante_id = :eid AND p.eliminado_en IS NULL
+            ORDER BY COALESCE(pa.actual, false) DESC, p.id DESC
+        """),
+        {"eid": data["estudiante_id"]},
+    ).mappings().all()
+    data["planes_estudiante"] = [
+        {
+            "id": int(op["id"]),
+            "periodo_academico_id": op["periodo_academico_id"],
+            "periodo_nombre": op["periodo_nombre"],
+            "periodo_actual": bool(op["periodo_actual"]),
+            "carrera_nombre": op["carrera_nombre"],
+            "total_plan": float(op["total_plan"] or 0),
+            "total_pagado": float(op["total_pagado"] or 0),
+            "saldo": float(op["saldo"] or 0),
+            "estado": op["estado"],
+        }
+        for op in otros_planes
     ]
     return data
 
@@ -1574,6 +1665,15 @@ def guardar_plan_pago(
         db.execute(text("DELETE FROM sgetecba.plan_pago_items WHERE plan_id = :id"), {"id": existente})
         db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante WHERE id = :id"), {"id": existente})
 
+    periodo_id_final = payload.periodo_academico_id
+    if payload.matriculacion_id is not None:
+        mat_periodo = db.execute(
+            text("SELECT periodo_academico_id FROM sgetecba.matriculaciones WHERE id = :mid AND eliminado_en IS NULL"),
+            {"mid": payload.matriculacion_id},
+        ).scalar()
+        if mat_periodo is not None:
+            periodo_id_final = int(mat_periodo)
+
     plan_id = db.execute(
         text("""
             INSERT INTO sgetecba.planes_pago_estudiante
@@ -1589,7 +1689,7 @@ def guardar_plan_pago(
         {
             "estudiante_id": payload.estudiante_id,
             "matriculacion_id": payload.matriculacion_id,
-            "periodo_id": payload.periodo_academico_id,
+            "periodo_id": periodo_id_final,
             "carrera_id": payload.carrera_id,
             "total_plan": payload.total_plan,
             "total_inicial": payload.total_inicial,
@@ -4487,6 +4587,41 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     congelados_count = 0
 
     deudores_list = []
+    # Pagos cobrados durante las fechas de los períodos seleccionados correspondientes a planes de gestiones anteriores
+    # Agrupados por estudiante para desglosar en tabla por carrera y modal de detalle
+    extra_ant_stmt = text("""
+        SELECT ppe.estudiante_id, COALESCE(SUM(pg.monto), 0) AS total_extra
+        FROM sgetecba.pagos_estudiante pg
+        JOIN sgetecba.plan_pago_items ppi ON ppi.id = pg.plan_item_id
+        JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+        LEFT JOIN sgetecba.cierres_gestion_caja cgc ON cgc.periodo_academico_id = ppe.periodo_academico_id
+        WHERE pg.eliminado_en IS NULL
+          AND pg.estado = 'REGISTRADO'
+          AND ppe.eliminado_en IS NULL
+          AND (ppe.periodo_academico_id IS NULL OR ppe.periodo_academico_id NOT IN :pids)
+          AND (cgc.fecha_cierre IS NULL OR pg.fecha_pago >= cgc.fecha_cierre::date)
+          AND EXISTS (
+              SELECT 1
+              FROM sgetecba.matriculaciones m
+              WHERE m.estudiante_id = ppe.estudiante_id
+                AND m.periodo_academico_id IN :pids
+                AND m.eliminado_en IS NULL
+          )
+          AND EXISTS (
+              SELECT 1
+              FROM sgetecba.periodos_academicos pa
+              WHERE pa.id IN :pids
+                AND pa.fecha_inicio IS NOT NULL
+                AND pg.fecha_pago >= pa.fecha_inicio
+                AND (pa.fecha_fin IS NULL OR pg.fecha_pago <= pa.fecha_fin)
+          )
+        GROUP BY ppe.estudiante_id
+    """).bindparams(bindparam("pids", expanding=True))
+    extra_por_estudiante = {
+        int(row["estudiante_id"]): float(row["total_extra"] or 0)
+        for row in db.execute(extra_ant_stmt, {"pids": p_ids}).mappings().all()
+    }
+
     carreras_map = {}
     turnos_map = {}
     grupos_map = {}

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.core.roles import ACADEMIC_READ_ROLES, ACADEMIC_WRITE_ROLES, CATALOG_READ_ROLES
+from app.core.roles import ACADEMIC_WRITE_ROLES, CATALOG_READ_ROLES
 from app.realtime.service import ACADEMIC_ROLE_CODES, emit_entity_event
 from app.schemas.common import (
     CarreraCreate,

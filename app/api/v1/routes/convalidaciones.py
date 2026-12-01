@@ -1,5 +1,4 @@
 from math import ceil
-from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import text

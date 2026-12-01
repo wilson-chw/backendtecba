@@ -564,9 +564,33 @@ def create_licencia(db: Session, data: LicenciaCreate, user_id: int) -> Licencia
             "user_id": user_id,
         },
     )
+    licencia_id = res.scalar_one()
+
+    # Si ya se llamó lista en esas fechas y tenía AUSENTE (id=2), cambiar automáticamente a JUSTIFICADO (id=4)
+    db.execute(
+        text("""
+            UPDATE sgetecba.detalle_asistencia da
+            SET estado_asistencia_id = 4,
+                observacion = COALESCE(NULLIF(da.observacion, ''), :obs_auto)
+            FROM sgetecba.sesiones_asistencia sa
+            WHERE da.sesion_asistencia_id = sa.id
+              AND da.estudiante_id = :estudiante_id
+              AND da.estado_asistencia_id = 2
+              AND sa.fecha_clase BETWEEN :fecha_inicio AND :fecha_fin
+              AND da.eliminado_en IS NULL
+              AND sa.eliminado_en IS NULL
+        """),
+        {
+            "estudiante_id": data.estudiante_id,
+            "fecha_inicio": data.fecha_inicio,
+            "fecha_fin": data.fecha_fin,
+            "obs_auto": f"Licencia: {data.motivo}",
+        },
+    )
+
     db.commit()
     lics = list_licencias(db=db, estudiante_id=data.estudiante_id)
-    return next(l for l in lics if l.id == res.scalar_one())
+    return next(l for l in lics if l.id == licencia_id)
 
 
 def delete_licencia(db: Session, licencia_id: int) -> bool:

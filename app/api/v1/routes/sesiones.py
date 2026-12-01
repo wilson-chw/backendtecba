@@ -1,9 +1,7 @@
 from datetime import date
-from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db

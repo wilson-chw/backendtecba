@@ -1,5 +1,4 @@
 import io
-from datetime import date
 from typing import Any, Dict, List
 
 from reportlab.lib import colors

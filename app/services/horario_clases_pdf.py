@@ -1,8 +1,7 @@
 import io
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from datetime import time, date
+from typing import Optional
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape

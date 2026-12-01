@@ -7,14 +7,13 @@ from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ROLE_ADMIN
 from app.core.security import get_password_hash
+from app.schemas.common import PageMeta, PaginatedResponse
 from app.schemas.usuarios import (
     UsuarioCreate,
     UsuarioRead,
     UsuarioUpdate,
     UsuarioActivoUpdate,
     UsuarioPasswordUpdate,
-    PageMeta,
-    PaginatedResponse,
 )
 
 router = APIRouter()

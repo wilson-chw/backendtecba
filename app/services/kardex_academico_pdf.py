@@ -1,15 +1,11 @@
 import io
-import os
 from datetime import date
 from typing import Any, Dict
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import cm
 from reportlab.platypus import (
-    HRFlowable,
-    Image,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -21,9 +17,6 @@ from app.services.pdf_utils import (
     BLANCO,
     GRIS_BORDE_UI,
     GRIS_TEXTO,
-    NARANJA,
-    NARANJA_CLARO,
-    NARANJA_OSCURO,
     NEGRO,
     encabezado_institucional,
 )

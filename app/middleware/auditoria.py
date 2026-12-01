@@ -1,4 +1,3 @@
-import json
 import jwt
 from jwt import InvalidTokenError
 from starlette.middleware.base import BaseHTTPMiddleware

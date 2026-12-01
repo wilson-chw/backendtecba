@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.core.roles import ACADEMIC_READ_ROLES, ACADEMIC_WRITE_ROLES, INSCRIPTION_ROLES
+from app.core.roles import ACADEMIC_READ_ROLES, INSCRIPTION_ROLES
 from app.crud.estudiantes_crud import _UPLOADS_BASE, _resolve_fotos
 from app.realtime.service import ACADEMIC_ROLE_CODES, emit_entity_event
 from app.schemas.common import (

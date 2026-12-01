@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ATTENDANCE_READ_ROLES, ATTENDANCE_WRITE_ROLES
-from app.crud.faltas_crud import get_falta_by_id, justificar_falta, list_faltas
+from app.crud.faltas_crud import justificar_falta, list_faltas
 from app.schemas.faltas import FaltaJustificarUpdate, FaltaRead
 
 router = APIRouter()

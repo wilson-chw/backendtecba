@@ -1,7 +1,5 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy.orm import Session
 
-from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, ACADEMIC_WRITE_ROLES
 from app.schemas.common import (
