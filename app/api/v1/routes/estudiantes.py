@@ -773,6 +773,41 @@ def update_mi_perfil(
     return {"ok": True, "message": "Información actualizada exitosamente."}
 
 
+@router.post("/mi-perfil/documento")
+def upload_documento_mi_perfil(
+    tipo: str = Query(..., description="bachiller o ci"),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user.get("user_id")
+    if tipo not in ("bachiller", "ci"):
+        raise HTTPException(status_code=400, detail="Tipo de documento inválido. Use 'bachiller' o 'ci'.")
+
+    content_type = file.content_type or ""
+    allowed_types = ["image/jpeg", "image/jpg", "image/png", "image/webp", "application/pdf"]
+    if content_type not in allowed_types:
+        raise HTTPException(status_code=400, detail="Formato no soportado. Use JPG, PNG, WEBP o PDF.")
+
+    content = file.file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="El archivo no debe superar los 10MB.")
+
+    ext = ".pdf" if "pdf" in content_type else (".png" if "png" in content_type else (".webp" if "webp" in content_type else ".jpg"))
+    student_dir = os.path.join(_UPLOADS_BASE, str(user_id))
+    os.makedirs(student_dir, exist_ok=True)
+    filename = f"doc_{tipo}{ext}"
+    filepath = os.path.join(student_dir, filename)
+    with open(filepath, "wb") as f:
+        f.write(content)
+
+    url = f"/uploads/estudiantes/{user_id}/{filename}"
+    col = "titulo_bachiller_url" if tipo == "bachiller" else "fotocopia_ci_url"
+    db.execute(text(f"UPDATE sgetecba.estudiantes SET {col} = :url WHERE id = :eid"), {"url": url, "eid": user_id})
+    db.commit()
+    return {"ok": True, "url": url, "tipo": tipo}
+
+
 @router.post("/mi-perfil/foto")
 def upload_foto_mi_perfil(
     file: UploadFile = File(...),
@@ -989,6 +1024,61 @@ def _build_estudiante_kardex_dict(db: Session, user_id: int) -> dict:
                 "fecha": "15/01/2025",
                 "materia_reconocida": (r.get("asignatura_nombre") or "Asignatura").title(),
             } if estado == "Convalidado" else None,
+        })
+
+    # 3b. Incluir notas históricas / extra cargadas en sgetecba.notas_finales
+    ci_est = str(estudiante.get("cedula_identidad") or "").strip()
+    nf_rows = db.execute(
+        text("""
+            SELECT
+                nf.id,
+                nf.asignatura_id,
+                COALESCE(a.nombre, nf.cod_subject) AS asignatura_nombre,
+                COALESCE(a.codigo, nf.cod_subject) AS codigo_asignatura,
+                COALESCE(c.nombre, nf.cod_career, estudiante_carrera.nombre, 'Sin Carrera') AS carrera_nombre,
+                COALESCE(nf.gestion, 'Histórico') AS gestion,
+                COALESCE(nf.periodo, 'Único') AS periodo_nombre,
+                nf.nota_final,
+                nf.instancia,
+                nf.estado
+            FROM sgetecba.notas_finales nf
+            LEFT JOIN sgetecba.asignaturas a ON a.id = nf.asignatura_id
+            LEFT JOIN sgetecba.carreras c ON c.id = nf.carrera_id
+            LEFT JOIN sgetecba.estudiantes e2 ON e2.id = :eid
+            LEFT JOIN sgetecba.carreras estudiante_carrera ON estudiante_carrera.id = e2.carrera_id
+            WHERE nf.eliminado_en IS NULL
+              AND (nf.estudiante_id = :eid OR (:ci <> '' AND nf.ci_student = :ci))
+            ORDER BY nf.gestion DESC, nf.id DESC
+        """),
+        {"eid": estudiante["id"], "ci": ci_est},
+    ).mappings().all()
+
+    for nf in nf_rows:
+        aid = nf["asignatura_id"] or -int(nf["id"])
+        gest = str(nf["gestion"] or "Histórico")
+        per = str(nf["periodo_nombre"] or "Único")
+        gestiones_set.add(gest)
+        periodos_set.add(per)
+        if nf["asignatura_id"]:
+            asig_procesadas_ids.add(int(nf["asignatura_id"]))
+        est_nf = "Aprobado" if str(nf["estado"] or "").upper() == "APROBADO" else "Reprobado"
+        materias_lista.append({
+            "inscripcion_id": None,
+            "asignatura_id": aid,
+            "codigo": nf["codigo_asignatura"],
+            "nombre": nf["asignatura_nombre"],
+            "carrera_nombre": nf["carrera_nombre"],
+            "nivel": "Histórico",
+            "semestre_num": 0,
+            "gestion": gest,
+            "periodo_nombre": per,
+            "nota_final": float(nf["nota_final"] or 0),
+            "instancia": float(nf["instancia"]) if nf["instancia"] is not None else None,
+            "estado": est_nf,
+            "docente": "Registro Histórico",
+            "es_extra": True,
+            "historial_calificaciones": [],
+            "convalidacion": None,
         })
 
     # Las asignaturas del pensum no inscritas cuentan como pendientes, pero no
