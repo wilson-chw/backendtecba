@@ -400,21 +400,14 @@ def dashboard_caja(
           AND pg.estado = 'REGISTRADO'
           AND ppe.eliminado_en IS NULL
           AND (ppe.periodo_academico_id IS NULL OR ppe.periodo_academico_id NOT IN :pids)
-          AND (cgc.fecha_cierre IS NULL OR pg.fecha_pago >= cgc.fecha_cierre::date)
+          AND cgc.fecha_cierre IS NOT NULL
+          AND pg.creado_en > cgc.fecha_cierre
           AND EXISTS (
               SELECT 1
               FROM sgetecba.matriculaciones m
               WHERE m.estudiante_id = ppe.estudiante_id
                 AND m.periodo_academico_id IN :pids
                 AND m.eliminado_en IS NULL
-          )
-          AND EXISTS (
-              SELECT 1
-              FROM sgetecba.periodos_academicos pa
-              WHERE pa.id IN :pids
-                AND pa.fecha_inicio IS NOT NULL
-                AND pg.fecha_pago >= pa.fecha_inicio
-                AND (pa.fecha_fin IS NULL OR pg.fecha_pago <= pa.fecha_fin)
           )
         GROUP BY ppe.estudiante_id
     """).bindparams(bindparam("pids", expanding=True))
@@ -4609,21 +4602,14 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
           AND pg.estado = 'REGISTRADO'
           AND ppe.eliminado_en IS NULL
           AND (ppe.periodo_academico_id IS NULL OR ppe.periodo_academico_id NOT IN :pids)
-          AND (cgc.fecha_cierre IS NULL OR pg.fecha_pago >= cgc.fecha_cierre::date)
+          AND cgc.fecha_cierre IS NOT NULL
+          AND pg.creado_en > cgc.fecha_cierre
           AND EXISTS (
               SELECT 1
               FROM sgetecba.matriculaciones m
               WHERE m.estudiante_id = ppe.estudiante_id
                 AND m.periodo_academico_id IN :pids
                 AND m.eliminado_en IS NULL
-          )
-          AND EXISTS (
-              SELECT 1
-              FROM sgetecba.periodos_academicos pa
-              WHERE pa.id IN :pids
-                AND pa.fecha_inicio IS NOT NULL
-                AND pg.fecha_pago >= pa.fecha_inicio
-                AND (pa.fecha_fin IS NULL OR pg.fecha_pago <= pa.fecha_fin)
           )
         GROUP BY ppe.estudiante_id
     """).bindparams(bindparam("pids", expanding=True))
