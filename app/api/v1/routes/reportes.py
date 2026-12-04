@@ -1496,11 +1496,12 @@ def dashboard_academico_filtros(
 
     periodos = db.execute(text("""
         SELECT pa.id, pa.codigo, pa.nombre, pa.modalidad_academica_id, pa.actual,
+               COALESCE(pa.activo, true) AS activo,
                ma.nombre AS modalidad_nombre
         FROM sgetecba.periodos_academicos pa
         LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = pa.modalidad_academica_id
-        WHERE pa.activo = true AND pa.eliminado_en IS NULL
-        ORDER BY pa.fecha_inicio DESC NULLS LAST, pa.id DESC
+        WHERE pa.eliminado_en IS NULL
+        ORDER BY pa.activo DESC, pa.fecha_inicio DESC NULLS LAST, pa.id DESC
     """)).mappings().all()
 
     carreras = db.execute(text("""
@@ -1651,7 +1652,7 @@ def dashboard_academico_resumen(
         SELECT pa.id, pa.nombre, pa.codigo, ma.nombre AS modalidad_nombre
         FROM sgetecba.periodos_academicos pa
         LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = pa.modalidad_academica_id
-        WHERE pa.activo = true AND pa.eliminado_en IS NULL
+        WHERE pa.eliminado_en IS NULL
     """
     p_evo_params: dict[str, Any] = {}
     if modalidad_id and modalidad_id > 0:
@@ -1711,7 +1712,7 @@ def dashboard_academico_comparativa_periodo(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> dict[str, Any]:
-    """Retorna las carreras con estudiantes matriculados, activos y abandonos para un período específico."""
+    """Retorna las carreras con estudiantes matriculados, regulares, becados, activos, abandonos y congelados para un período específico."""
     filtro_periodo = ""
     params: dict[str, Any] = {}
     if periodo_id and periodo_id > 0:
@@ -1723,10 +1724,42 @@ def dashboard_academico_comparativa_periodo(
             c.id AS carrera_id,
             c.nombre AS carrera_nombre,
             COUNT(DISTINCT m.estudiante_id) AS total_estudiantes,
-            COUNT(DISTINCT CASE WHEN ae.id IS NOT NULL AND ae.eliminado_en IS NULL AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA') THEN ae.estudiante_id END) AS abandonos
+            COUNT(DISTINCT CASE
+                WHEN ae.id IS NOT NULL
+                  OR UPPER(COALESCE(ee.codigo, '')) = 'ABANDONO'
+                  OR e.estado_estudiante_id = 4
+                THEN m.estudiante_id
+            END) AS abandonos,
+            COUNT(DISTINCT CASE
+                WHEN (UPPER(COALESCE(ee.codigo, '')) = 'CONGELADO' OR e.estado_estudiante_id = 14)
+                  AND ae.id IS NULL
+                THEN m.estudiante_id
+            END) AS congelados,
+            COUNT(DISTINCT CASE
+                WHEN b.id IS NOT NULL
+                  AND ae.id IS NULL
+                  AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'CONGELADO', 'SUSPENDIDO', 'INACTIVO', 'LICENCIA')
+                THEN m.estudiante_id
+            END) AS becados,
+            COUNT(DISTINCT CASE
+                WHEN b.id IS NULL
+                  AND ae.id IS NULL
+                  AND COALESCE(ee.codigo, '') NOT IN ('ABANDONO', 'CONGELADO', 'SUSPENDIDO', 'INACTIVO', 'LICENCIA')
+                THEN m.estudiante_id
+            END) AS regulares
         FROM sgetecba.matriculaciones m
         JOIN sgetecba.carreras c ON c.id = m.carrera_id AND c.eliminado_en IS NULL
-        LEFT JOIN sgetecba.abandonos_estudiantes ae ON ae.estudiante_id = m.estudiante_id AND ae.eliminado_en IS NULL
+        JOIN sgetecba.estudiantes e ON e.id = m.estudiante_id AND e.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        LEFT JOIN sgetecba.abandonos_estudiantes ae
+               ON ae.estudiante_id = m.estudiante_id
+              AND ae.eliminado_en IS NULL
+              AND (ae.inscripcion_id IS NULL OR UPPER(COALESCE(ae.tipo_abandono, '')) != 'MATERIA')
+        LEFT JOIN sgetecba.becas_estudiante b
+               ON b.estudiante_id = m.estudiante_id
+              AND b.activo = true
+              AND b.eliminado_en IS NULL
+              AND (b.periodo_academico_id IS NULL OR b.periodo_academico_id = m.periodo_academico_id)
         WHERE m.eliminado_en IS NULL AND m.activo = true {filtro_periodo}
         GROUP BY c.id, c.nombre
         ORDER BY total_estudiantes DESC, c.nombre ASC
@@ -1737,6 +1770,9 @@ def dashboard_academico_comparativa_periodo(
             "carrera_id": int(r["carrera_id"]),
             "carrera_nombre": r["carrera_nombre"],
             "total_estudiantes": int(r["total_estudiantes"]),
+            "regulares": int(r["regulares"]),
+            "becados": int(r["becados"]),
+            "congelados": int(r["congelados"]),
             "activos": max(int(r["total_estudiantes"]) - int(r["abandonos"]), 0),
             "abandonos": int(r["abandonos"]),
         }
