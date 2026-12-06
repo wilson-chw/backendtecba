@@ -1166,6 +1166,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
             SELECT p.id, p.periodo_academico_id,
                    COALESCE(pa.nombre, 'Sin período') AS periodo_nombre,
                    COALESCE(pa.actual, false) AS periodo_actual,
+                   (cgc.id IS NOT NULL OR NOT COALESCE(pa.activo, true)) AS periodo_cerrado,
                    COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
                    COALESCE(p.total_plan, 0) AS total_plan,
                    COALESCE(p.total_pagado, 0) AS total_pagado,
@@ -1173,6 +1174,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
                    COALESCE(p.estado, 'PENDIENTE') AS estado
             FROM sgetecba.planes_pago_estudiante p
             LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
+            LEFT JOIN sgetecba.cierres_gestion_caja cgc ON cgc.periodo_academico_id = pa.id
             LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
             WHERE p.estudiante_id = :eid AND p.eliminado_en IS NULL
             ORDER BY COALESCE(pa.actual, false) DESC, p.id DESC
@@ -1185,6 +1187,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
             "periodo_academico_id": op["periodo_academico_id"],
             "periodo_nombre": op["periodo_nombre"],
             "periodo_actual": bool(op["periodo_actual"]),
+            "periodo_cerrado": bool(op["periodo_cerrado"]),
             "carrera_nombre": op["carrera_nombre"],
             "total_plan": float(op["total_plan"] or 0),
             "total_pagado": float(op["total_pagado"] or 0),
@@ -1631,32 +1634,10 @@ def guardar_plan_pago(
         {"eid": payload.estudiante_id, "mid": payload.matriculacion_id},
     ).scalar()
     if existente:
-        pagos = db.execute(
-            text("""
-                SELECT 1
-                FROM sgetecba.pagos_estudiante p
-                JOIN sgetecba.plan_pago_items i ON i.id = p.plan_item_id
-                WHERE i.plan_id = :id AND p.eliminado_en IS NULL
-                LIMIT 1
-            """),
-            {"id": existente},
-        ).first()
-        if pagos:
-            raise HTTPException(
-                status_code=409,
-                detail="Este estudiante ya tiene pagos registrados en su plan. No se puede recalcular.",
-            )
-        beca_aplicada = db.execute(
-            text("SELECT 1 FROM sgetecba.beca_aplicaciones WHERE plan_id = :id LIMIT 1"),
-            {"id": existente},
-        ).first()
-        if beca_aplicada:
-            raise HTTPException(
-                status_code=409,
-                detail="Este plan ya tiene cobertura de beca aplicada. Eliminá el plan y generá uno nuevo para recalcular.",
-            )
-        db.execute(text("DELETE FROM sgetecba.plan_pago_items WHERE plan_id = :id"), {"id": existente})
-        db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante WHERE id = :id"), {"id": existente})
+        raise HTTPException(
+            status_code=409,
+            detail=f"Esta carrera ya tiene un plan de pagos registrado para esta matrícula/período (Plan N° {existente}). Eliminá el plan existente si deseás volver a generarlo.",
+        )
 
     periodo_id_final = payload.periodo_academico_id
     if payload.matriculacion_id is not None:

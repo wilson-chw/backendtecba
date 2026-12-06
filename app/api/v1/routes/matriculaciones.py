@@ -1400,6 +1400,27 @@ def panel_alumnos(
     }
 
 
+@router.get("/resumen-horarios")
+def resumen_horarios_por_carrera(
+    periodo_id: int = Query(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles("ADMIN", "ASISTENTE_ACADEMICO", "SECRETARIA")),
+) -> dict:
+    """Devuelve cuántas materias distintas tienen horario asignado por carrera en un período."""
+    rows = db.execute(
+        text("""
+            SELECT oa.carrera_id, COUNT(DISTINCT oa.asignatura_id) AS materias_con_horario
+            FROM sgetecba.ofertas_asignaturas oa
+            JOIN sgetecba.horario_clases hc ON hc.oferta_asignatura_id = oa.id AND hc.eliminado_en IS NULL
+            WHERE oa.periodo_academico_id = :pid
+              AND oa.eliminado_en IS NULL
+            GROUP BY oa.carrera_id
+        """),
+        {"pid": periodo_id},
+    ).mappings().all()
+    return {str(r["carrera_id"]): int(r["materias_con_horario"] or 0) for r in rows}
+
+
 @router.delete("/limpiar-todas", status_code=200)
 def limpiar_todas_matriculaciones(
     confirmar: bool = Query(default=False, description="Debe enviarse confirmar=true para ejecutar la limpieza"),
