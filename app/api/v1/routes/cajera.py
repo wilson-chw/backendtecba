@@ -3033,9 +3033,13 @@ def reporte_morosidad(
     carrera_id: Optional[int] = Query(default=None),
     turno_id: Optional[int] = Query(default=None),
     grupo_id: Optional[int] = Query(default=None),
+    nivel_id: Optional[int] = Query(default=None),
     periodo_id: Optional[int] = Query(default=None),
+    periodo_ids: Optional[str] = Query(default=None, description="IDs de períodos separados por coma"),
     modalidad: Optional[str] = Query(default=None, description="SEMESTRAL, ANUAL, MODULAR"),
     mes: Optional[int] = Query(default=None, ge=1, le=12),
+    mes_desde: Optional[int] = Query(default=None, ge=1, le=12),
+    mes_hasta: Optional[int] = Query(default=None, ge=1, le=12),
     anio: Optional[int] = Query(default=None),
     nivel_atraso: Optional[str] = Query(default=None, description="LEVE (1), MEDIA (2), SEVERA (3+), ABANDONO, CONGELADO"),
     estado_pago: Optional[str] = Query(default=None, description="MOROSO, AL_DIA, PENDIENTE, ABANDONO, CONGELADO, TODOS"),
@@ -3123,13 +3127,39 @@ def reporte_morosidad(
         sql += " AND m.grupo_id = :grupo_id"
         params["grupo_id"] = int(grupo_id)
 
+    if nivel_id is not None:
+        sql += """
+            AND EXISTS (
+                SELECT 1
+                FROM sgetecba.inscripciones ins
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = ins.oferta_asignatura_id
+                WHERE ins.estudiante_id = e.id
+                  AND ins.activo = TRUE
+                  AND oa.nivel_academico_id = :nivel_id
+            )
+        """
+        params["nivel_id"] = int(nivel_id)
+
     if periodo_id is not None:
         sql += " AND COALESCE(p.periodo_academico_id, m.periodo_academico_id) = :periodo_id"
         params["periodo_id"] = int(periodo_id)
+    elif periodo_ids:
+        p_ids = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
+        if p_ids:
+            sql += " AND COALESCE(p.periodo_academico_id, m.periodo_academico_id) = ANY(:periodo_ids)"
+            params["periodo_ids"] = p_ids
 
     if modalidad:
         sql += " AND UPPER(COALESCE(ma.nombre, '')) LIKE :modalidad_pat"
         params["modalidad_pat"] = f"%{modalidad.upper()}%"
+
+    if mes_desde is not None:
+        sql += " AND i.fecha_vencimiento IS NOT NULL AND EXTRACT(MONTH FROM i.fecha_vencimiento) >= :mes_desde"
+        params["mes_desde"] = int(mes_desde)
+
+    if mes_hasta is not None:
+        sql += " AND i.fecha_vencimiento IS NOT NULL AND EXTRACT(MONTH FROM i.fecha_vencimiento) <= :mes_hasta"
+        params["mes_hasta"] = int(mes_hasta)
 
     sql += """
         GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
@@ -5077,6 +5107,223 @@ def verificar_deuda_estudiante(
 # ═══════════════════════════════════════════════════════════════════════════════
 # PDF EXPORTS — Cierre de Gestión
 # ═══════════════════════════════════════════════════════════════════════════════
+
+
+@router.get("/cierres-gestion/informe-consolidado-pdf")
+def descargar_informe_consolidado_cierre_pdf(
+    periodo_ids: str = Query(..., description="IDs de períodos separados por coma"),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    """Genera un único PDF consolidado con gráfica y desglose por período y por carrera."""
+    ids = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Debe seleccionar al menos un período.")
+
+    rows = db.execute(
+        text("""
+            SELECT
+                pa.id AS periodo_id,
+                pa.nombre AS periodo_nombre,
+                pa.codigo AS periodo_codigo,
+                COUNT(DISTINCT p.id) AS total_planes,
+                COALESCE(SUM(p.total_plan), 0) AS total_esperado,
+                COALESCE(SUM(p.total_pagado), 0) AS total_recaudado,
+                COALESCE(SUM(p.saldo), 0) AS total_saldo,
+                COALESCE(SUM(COALESCE(becas.total_beca, 0)), 0) AS total_beca
+            FROM sgetecba.periodos_academicos pa
+            LEFT JOIN sgetecba.planes_pago_estudiante p
+                ON p.periodo_academico_id = pa.id AND p.eliminado_en IS NULL
+            LEFT JOIN LATERAL (
+                SELECT COALESCE(SUM(i.monto_beca), 0) AS total_beca
+                FROM sgetecba.plan_pago_items i
+                WHERE i.plan_id = p.id
+            ) becas ON TRUE
+            WHERE pa.id = ANY(:ids)
+            GROUP BY pa.id, pa.nombre, pa.codigo
+            ORDER BY pa.id DESC
+        """),
+        {"ids": ids},
+    ).mappings().all()
+
+    carrera_rows = db.execute(
+        text("""
+            SELECT
+                pa.id AS periodo_id,
+                COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+                COUNT(DISTINCT p.id) AS total_planes,
+                COALESCE(SUM(p.total_plan), 0) AS total_esperado,
+                COALESCE(SUM(p.total_pagado), 0) AS total_recaudado,
+                COALESCE(SUM(p.saldo), 0) AS total_saldo,
+                COALESCE(SUM(COALESCE(becas.total_beca, 0)), 0) AS total_beca
+            FROM sgetecba.periodos_academicos pa
+            JOIN sgetecba.planes_pago_estudiante p
+                ON p.periodo_academico_id = pa.id AND p.eliminado_en IS NULL
+            LEFT JOIN sgetecba.matriculaciones m ON m.id = p.matriculacion_id
+            LEFT JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
+            LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(p.carrera_id, m.carrera_id, e.carrera_id)
+            LEFT JOIN LATERAL (
+                SELECT COALESCE(SUM(i.monto_beca), 0) AS total_beca
+                FROM sgetecba.plan_pago_items i
+                WHERE i.plan_id = p.id
+            ) becas ON TRUE
+            WHERE pa.id = ANY(:ids)
+            GROUP BY pa.id, c.nombre
+            ORDER BY pa.id DESC, total_recaudado DESC, carrera_nombre ASC
+        """),
+        {"ids": ids},
+    ).mappings().all()
+
+    carreras_por_periodo: dict[int, list[dict]] = {}
+    for cr in carrera_rows:
+        carreras_por_periodo.setdefault(int(cr["periodo_id"]), []).append(dict(cr))
+
+    import io
+    from reportlab.graphics.charts.barcharts import VerticalBarChart
+    from reportlab.graphics.shapes import Drawing
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import landscape, letter
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=28, rightMargin=28, topMargin=26, bottomMargin=26)
+    styles = getSampleStyleSheet()
+    sub_style = ParagraphStyle("Sub", parent=styles["Normal"], fontSize=9, textColor=colors.HexColor("#475569"))
+    sec_style = ParagraphStyle("Sec", parent=styles["Heading2"], fontSize=11, textColor=colors.HexColor("#0f172a"), spaceBefore=10, spaceAfter=4)
+
+    elements = []
+    elements.append(Paragraph("<b>TECBA — INFORME EJECUTIVO CONSOLIDADO DE GESTIONES</b>", styles["Title"]))
+    elements.append(Paragraph(f"Resumen financiero consolidado y desglose por carrera de {len(rows)} período(s) seleccionado(s).", sub_style))
+    elements.append(Spacer(1, 10))
+
+    sum_planes = sum(int(r["total_planes"] or 0) for r in rows)
+    sum_esp = sum(float(r["total_esperado"] or 0) for r in rows)
+    sum_rec = sum(float(r["total_recaudado"] or 0) for r in rows)
+    sum_sal = sum(float(r["total_saldo"] or 0) for r in rows)
+    sum_beca = sum(float(r["total_beca"] or 0) for r in rows)
+    pct_global = round((sum_rec * 100.0 / sum_esp), 1) if sum_esp > 0 else 0.0
+
+    # Tabla resumen consolidado
+    table_data = [["Período / Gestión", "Código", "Planes", "Esperado (Bs)", "Recaudado (Bs)", "Becas (Bs)", "Deuda / Saldo (Bs)", "% Cobranza"]]
+    for r in rows:
+        esp = float(r["total_esperado"] or 0)
+        rec = float(r["total_recaudado"] or 0)
+        pct = round((rec * 100.0 / esp), 1) if esp > 0 else 0.0
+        table_data.append([
+            str(r["periodo_nombre"]),
+            str(r["periodo_codigo"]),
+            str(int(r["total_planes"] or 0)),
+            f"{esp:,.2f}",
+            f"{rec:,.2f}",
+            f"{float(r['total_beca'] or 0):,.2f}",
+            f"{float(r['total_saldo'] or 0):,.2f}",
+            f"{pct}%",
+        ])
+
+    table_data.append([
+        "TOTAL CONSOLIDADO",
+        "—",
+        str(sum_planes),
+        f"{sum_esp:,.2f}",
+        f"{sum_rec:,.2f}",
+        f"{sum_beca:,.2f}",
+        f"{sum_sal:,.2f}",
+        f"{pct_global}%",
+    ])
+
+    t = Table(table_data, repeatRows=1)
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#ffedd5")),
+        ("TEXTCOLOR", (0, -1), (-1, -1), colors.HexColor("#9a3412")),
+        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    elements.append(t)
+    elements.append(Spacer(1, 12))
+
+    # Gráfica comparativa por período (Recaudado vs Deuda)
+    if rows:
+        drawing = Drawing(680, 165)
+        bc = VerticalBarChart()
+        bc.x = 55
+        bc.y = 25
+        bc.height = 120
+        bc.width = 590
+        bc.data = [
+            [float(r["total_recaudado"] or 0) for r in rows],
+            [float(r["total_saldo"] or 0) for r in rows],
+        ]
+        bc.categoryAxis.categoryNames = [str(r["periodo_nombre"])[:18] for r in rows]
+        bc.categoryAxis.labels.fontSize = 7.5
+        bc.valueAxis.labels.fontSize = 7.5
+        bc.valueAxis.valueMin = 0
+        bc.bars[0].fillColor = colors.HexColor("#0d9488")
+        bc.bars[1].fillColor = colors.HexColor("#e11d48")
+        drawing.add(bc)
+        elements.append(Paragraph("<b>Comparativa Gráfica por Período (Verde: Recaudado Bs | Rojo: Deuda/Saldo Bs)</b>", sub_style))
+        elements.append(drawing)
+        elements.append(Spacer(1, 10))
+
+    # Desglose por período y sus carreras
+    for r in rows:
+        pid = int(r["periodo_id"])
+        esp = float(r["total_esperado"] or 0)
+        rec = float(r["total_recaudado"] or 0)
+        sal = float(r["total_saldo"] or 0)
+        pct = round((rec * 100.0 / esp), 1) if esp > 0 else 0.0
+        elements.append(Paragraph(
+            f"Período: {r['periodo_nombre']} ({r['periodo_codigo']}) — Esperado: Bs {esp:,.2f} | Recaudado: Bs {rec:,.2f} | Deuda: Bs {sal:,.2f} ({pct}%)",
+            sec_style,
+        ))
+        c_list = carreras_por_periodo.get(pid, [])
+        if not c_list:
+            elements.append(Paragraph("Sin planes registrados en este período.", sub_style))
+            continue
+
+        c_data = [["Carrera", "Planes", "Esperado (Bs)", "Recaudado (Bs)", "Becas (Bs)", "Deuda / Saldo (Bs)", "% Cobranza"]]
+        for cr in c_list:
+            c_esp = float(cr["total_esperado"] or 0)
+            c_rec = float(cr["total_recaudado"] or 0)
+            c_pct = round((c_rec * 100.0 / c_esp), 1) if c_esp > 0 else 0.0
+            c_data.append([
+                str(cr["carrera_nombre"]),
+                str(int(cr["total_planes"] or 0)),
+                f"{c_esp:,.2f}",
+                f"{c_rec:,.2f}",
+                f"{float(cr['total_beca'] or 0):,.2f}",
+                f"{float(cr['total_saldo'] or 0):,.2f}",
+                f"{c_pct}%",
+            ])
+
+        ct = Table(c_data, repeatRows=1)
+        ct.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#e2e8f0")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+            ("PADDING", (0, 0), (-1, -1), 4.5),
+        ]))
+        elements.append(ct)
+        elements.append(Spacer(1, 8))
+
+    doc.build(elements)
+
+    pdf_bytes = buf.getvalue()
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="informe_consolidado_gestiones.pdf"'},
+    )
 
 
 @router.get("/cierres-gestion/{periodo_id}/informe-ejecutivo-pdf")

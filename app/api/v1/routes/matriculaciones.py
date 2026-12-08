@@ -638,6 +638,83 @@ def create_matriculacion_masiva(
         "errores": errores,
     }
 
+def _validar_cruces_horario(
+    db: Session,
+    periodo_academico_id: int,
+    carrera_id: int,
+    asignatura_ids: list[int],
+    turno_id: int | None = None,
+    grupo_id: int | None = None,
+) -> None:
+    """Valida que las asignaturas seleccionadas no tengan cruces de día/hora en horario_clases."""
+    if len(asignatura_ids) < 2:
+        return
+
+    filtros = [
+        "oa.periodo_academico_id = :periodo_id",
+        "oa.carrera_id = :carrera_id",
+        "oa.asignatura_id = ANY(:asignatura_ids)",
+        "oa.eliminado_en IS NULL",
+        "h.activo = TRUE",
+    ]
+    params: dict = {
+        "periodo_id": periodo_academico_id,
+        "carrera_id": carrera_id,
+        "asignatura_ids": asignatura_ids,
+    }
+    if turno_id is not None:
+        filtros.append("oa.turno_id = :turno_id")
+        params["turno_id"] = turno_id
+    if grupo_id is not None:
+        filtros.append("oa.grupo_id = :grupo_id")
+        params["grupo_id"] = grupo_id
+
+    where_sql = " AND ".join(filtros)
+    rows = db.execute(
+        text(f"""
+            SELECT
+                oa.asignatura_id,
+                a.nombre AS asignatura_nombre,
+                h.dia_semana,
+                h.hora_inicio,
+                h.hora_fin
+            FROM sgetecba.horario_clases h
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = h.oferta_asignatura_id
+            JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+            WHERE {where_sql}
+            ORDER BY h.dia_semana, h.hora_inicio
+        """),
+        params,
+    ).mappings().all()
+
+    dias_map = {1: "Lunes", 2: "Martes", 3: "Miércoles", 4: "Jueves", 5: "Viernes", 6: "Sábado", 7: "Domingo"}
+    for idx in range(len(rows)):
+        r1 = rows[idx]
+        if not r1.get("hora_inicio") or not r1.get("hora_fin"):
+            continue
+        for jdx in range(idx + 1, len(rows)):
+            r2 = rows[jdx]
+            if not r2.get("hora_inicio") or not r2.get("hora_fin"):
+                continue
+            if r1["asignatura_id"] == r2["asignatura_id"]:
+                continue
+            if r1["dia_semana"] == r2["dia_semana"]:
+                if r1["hora_inicio"] < r2["hora_fin"] and r1["hora_fin"] > r2["hora_inicio"]:
+                    dia_txt = dias_map.get(int(r1["dia_semana"] or 0), f"Día {r1['dia_semana']}")
+                    hi1 = r1["hora_inicio"].strftime("%H:%M")
+                    hf1 = r1["hora_fin"].strftime("%H:%M")
+                    hi2 = r2["hora_inicio"].strftime("%H:%M")
+                    hf2 = r2["hora_fin"].strftime("%H:%M")
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Cruce de horario detectado ({dia_txt}): "
+                            f"{r1['asignatura_nombre']} ({hi1}-{hf1}) se solapa con "
+                            f"{r2['asignatura_nombre']} ({hi2}-{hf2})."
+                        ),
+                    )
+
+
 @router.post("/inscribir", status_code=status.HTTP_201_CREATED)
 def inscribir_matricula(
     payload: MatriculacionInscribir,
@@ -688,6 +765,15 @@ def inscribir_matricula(
     ).mappings().first()
     if not periodo:
         raise HTTPException(status_code=404, detail="El período no existe o está inactivo.")
+
+    _validar_cruces_horario(
+        db=db,
+        periodo_academico_id=payload.periodo_academico_id,
+        carrera_id=payload.carrera_id,
+        asignatura_ids=asignatura_ids,
+        turno_id=getattr(payload, "turno_id", None),
+        grupo_id=getattr(payload, "grupo_id", None),
+    )
 
     malla_id = db.execute(
         text("""

@@ -1127,6 +1127,185 @@ def _build_estudiante_kardex_dict(db: Session, user_id: int) -> dict:
     }
 
 
+@router.get("/mis-asistencias", response_model=dict)
+def get_mis_asistencias(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Retorna el detalle de asistencias por materia y sesión para el estudiante autenticado."""
+    user_id = current_user.get("user_id")
+    est_id = _resolve_estudiante_id_for_user(db, user_id)
+
+    materias_sql = text("""
+        SELECT
+            oa.id AS oferta_asignatura_id,
+            a.nombre AS asignatura_nombre,
+            a.codigo AS asignatura_codigo,
+            COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+            COALESCE(p.nombre, 'Actual') AS periodo_nombre,
+            COALESCE(t.nombre, '') AS turno_nombre,
+            COALESCE(g.nombre, '') AS grupo_nombre
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id AND oa.eliminado_en IS NULL
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.periodos_academicos p ON p.id = oa.periodo_academico_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+        WHERE i.estudiante_id = :estudiante_id
+          AND i.activo = TRUE
+          AND i.eliminado_en IS NULL
+        ORDER BY p.id DESC NULLS LAST, a.nombre ASC
+    """)
+    materias_rows = [dict(r) for r in db.execute(materias_sql, {"estudiante_id": est_id}).mappings().all()]
+
+    sesiones_sql = text("""
+        SELECT
+            sa.oferta_asignatura_id,
+            sa.fecha_clase,
+            COALESCE(ea.codigo, 'SIN_REGISTRO') AS estado_codigo,
+            COALESCE(ea.nombre, 'Sin registro') AS estado_nombre,
+            COALESCE(ea.cuenta_como_falta, FALSE) AS cuenta_como_falta,
+            da.observacion
+        FROM sgetecba.sesiones_asistencia sa
+        JOIN sgetecba.inscripciones i ON i.oferta_asignatura_id = sa.oferta_asignatura_id
+            AND i.estudiante_id = :estudiante_id AND i.activo = TRUE AND i.eliminado_en IS NULL
+        LEFT JOIN sgetecba.detalle_asistencia da ON da.sesion_asistencia_id = sa.id
+            AND da.estudiante_id = :estudiante_id AND da.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+        WHERE sa.eliminado_en IS NULL
+          AND sa.estado_sesion != 'CANCELADA'
+        ORDER BY sa.fecha_clase DESC, sa.id DESC
+    """)
+    sesiones_rows = [dict(r) for r in db.execute(sesiones_sql, {"estudiante_id": est_id}).mappings().all()]
+
+    sesiones_por_oferta: dict[int, list[dict]] = {}
+    for sr in sesiones_rows:
+        oid = int(sr["oferta_asignatura_id"])
+        sesiones_por_oferta.setdefault(oid, []).append({
+            "fecha": sr["fecha_clase"].isoformat() if sr.get("fecha_clase") else None,
+            "estado_codigo": sr["estado_codigo"],
+            "estado_nombre": sr["estado_nombre"],
+            "cuenta_como_falta": bool(sr["cuenta_como_falta"]),
+            "observacion": sr.get("observacion"),
+        })
+
+    total_sesiones_global = 0
+    total_presentes_global = 0
+    total_retrasos_global = 0
+    total_licencias_global = 0
+    total_faltas_global = 0
+
+    materias_out = []
+    for m in materias_rows:
+        oid = int(m["oferta_asignatura_id"])
+        ses_list = sesiones_por_oferta.get(oid, [])
+        total_s = len(ses_list)
+        presentes = sum(1 for s in ses_list if str(s["estado_codigo"]).upper() in ("PRESENTE", "P"))
+        retrasos = sum(1 for s in ses_list if str(s["estado_codigo"]).upper() in ("RETRASO", "R", "TARDANZA"))
+        licencias = sum(1 for s in ses_list if str(s["estado_codigo"]).upper() in ("LICENCIA", "L", "JUSTIFICADO"))
+        faltas = sum(1 for s in ses_list if s["cuenta_como_falta"] or str(s["estado_codigo"]).upper() in ("FALTA", "F", "AUSENTE"))
+
+        asistidas = total_s - faltas
+        pct = round((asistidas * 100.0 / total_s), 1) if total_s > 0 else 100.0
+
+        total_sesiones_global += total_s
+        total_presentes_global += presentes
+        total_retrasos_global += retrasos
+        total_licencias_global += licencias
+        total_faltas_global += faltas
+
+        materias_out.append({
+            "oferta_asignatura_id": oid,
+            "asignatura_nombre": m["asignatura_nombre"],
+            "asignatura_codigo": m["asignatura_codigo"],
+            "carrera_nombre": m["carrera_nombre"],
+            "periodo_nombre": m["periodo_nombre"],
+            "turno_nombre": m["turno_nombre"],
+            "grupo_nombre": m["grupo_nombre"],
+            "total_sesiones": total_s,
+            "presentes": presentes,
+            "retrasos": retrasos,
+            "licencias": licencias,
+            "faltas": faltas,
+            "porcentaje_asistencia": pct,
+            "en_riesgo": total_s > 0 and pct < 75.0,
+            "sesiones": ses_list,
+        })
+
+    pct_global = (
+        round(((total_sesiones_global - total_faltas_global) * 100.0 / total_sesiones_global), 1)
+        if total_sesiones_global > 0
+        else 100.0
+    )
+
+    return {
+        "resumen": {
+            "total_materias": len(materias_out),
+            "total_sesiones": total_sesiones_global,
+            "presentes": total_presentes_global,
+            "retrasos": total_retrasos_global,
+            "licencias": total_licencias_global,
+            "faltas": total_faltas_global,
+            "porcentaje_general": pct_global,
+        },
+        "materias": materias_out,
+    }
+
+
+@router.get("/mis-calificaciones-parciales", response_model=dict)
+def get_mis_calificaciones_parciales(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Retorna el desglose de notas parciales (sgetecba.desglose_notas) del estudiante autenticado."""
+    user_id = current_user.get("user_id")
+    est_id = _resolve_estudiante_id_for_user(db, user_id)
+
+    sql = text("""
+        SELECT
+            dn.oferta_asignatura_id,
+            a.nombre AS asignatura_nombre,
+            a.codigo AS asignatura_codigo,
+            COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+            COALESCE(p.nombre, 'Actual') AS periodo_nombre,
+            dn.p1_parcial, dn.p1_practicas, dn.p1_proyecto, dn.p1_total,
+            dn.p2_parcial, dn.p2_practicas, dn.p2_proyecto, dn.p2_total,
+            dn.p3_parcial, dn.p3_practicas, dn.p3_proyecto, dn.p3_total,
+            dn.ef_parcial, dn.ef_practicas, dn.ef_proyecto, dn.ef_total,
+            dn.nota_final_total,
+            dn.segunda_instancia,
+            dn.nota_final,
+            dn.observacion
+        FROM sgetecba.desglose_notas dn
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = dn.oferta_asignatura_id AND oa.eliminado_en IS NULL
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.periodos_academicos p ON p.id = oa.periodo_academico_id
+        WHERE dn.estudiante_id = :estudiante_id
+        ORDER BY p.id DESC NULLS LAST, a.nombre ASC
+    """)
+    rows = [dict(r) for r in db.execute(sql, {"estudiante_id": est_id}).mappings().all()]
+    items = []
+    for r in rows:
+        items.append({
+            "oferta_asignatura_id": r["oferta_asignatura_id"],
+            "asignatura_nombre": r["asignatura_nombre"],
+            "asignatura_codigo": r["asignatura_codigo"],
+            "carrera_nombre": r["carrera_nombre"],
+            "periodo_nombre": r["periodo_nombre"],
+            "p1_total": float(r["p1_total"]) if r.get("p1_total") is not None else None,
+            "p2_total": float(r["p2_total"]) if r.get("p2_total") is not None else None,
+            "p3_total": float(r["p3_total"]) if r.get("p3_total") is not None else None,
+            "ef_total": float(r["ef_total"]) if r.get("ef_total") is not None else None,
+            "nota_final_total": float(r["nota_final_total"]) if r.get("nota_final_total") is not None else None,
+            "segunda_instancia": float(r["segunda_instancia"]) if r.get("segunda_instancia") is not None else None,
+            "nota_final": float(r["nota_final"]) if r.get("nota_final") is not None else None,
+            "observacion": r.get("observacion"),
+        })
+    return {"items": items}
+
+
 @router.get("/mi-kardex", response_model=dict)
 def get_mi_kardex(
     db: Session = Depends(get_db),

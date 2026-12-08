@@ -1,6 +1,6 @@
 from datetime import date
 from math import ceil
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse, Response
@@ -381,6 +381,136 @@ def get_asistencia(
     if not asistencia:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asistencia no encontrada.")
     return asistencia
+
+
+@router.get("/reporte-riesgo")
+def reporte_riesgo_por_carrera(
+    periodo_academico_id: Optional[int] = Query(None),
+    carrera_ids: Optional[str] = Query(None, description="IDs de carreras separados por coma"),
+    fecha_inicio: Optional[date] = Query(None),
+    fecha_fin: Optional[date] = Query(None),
+    min_faltas: int = Query(3, ge=1),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+):
+    """Reporte gerencial de asistencia por carrera (gráfica) y nómina de estudiantes con faltas críticas."""
+    filtros = ["sa.eliminado_en IS NULL", "sa.estado_sesion != 'CANCELADA'", "oa.eliminado_en IS NULL"]
+    params: dict = {"min_faltas": min_faltas}
+
+    if periodo_academico_id:
+        filtros.append("oa.periodo_academico_id = :periodo_id")
+        params["periodo_id"] = periodo_academico_id
+
+    if carrera_ids:
+        ids_parsed = [int(x.strip()) for x in carrera_ids.split(",") if x.strip().isdigit()]
+        if ids_parsed:
+            filtros.append("oa.carrera_id = ANY(:carrera_ids)")
+            params["carrera_ids"] = ids_parsed
+
+    if fecha_inicio:
+        filtros.append("sa.fecha_clase >= :fecha_inicio")
+        params["fecha_inicio"] = fecha_inicio
+
+    if fecha_fin:
+        filtros.append("sa.fecha_clase <= :fecha_fin")
+        params["fecha_fin"] = fecha_fin
+
+    where_sql = " AND ".join(filtros)
+
+    # 1. Resumen por carrera para gráfica de barras/columnas
+    carrera_sql = text(f"""
+        SELECT
+            c.id AS carrera_id,
+            COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+            COUNT(da.id) AS total_registros,
+            COUNT(CASE WHEN UPPER(COALESCE(ea.codigo, '')) IN ('PRESENTE', 'P') THEN 1 END) AS presentes,
+            COUNT(CASE WHEN UPPER(COALESCE(ea.codigo, '')) IN ('RETRASO', 'R', 'TARDANZA') THEN 1 END) AS retrasos,
+            COUNT(CASE WHEN UPPER(COALESCE(ea.codigo, '')) IN ('LICENCIA', 'L', 'JUSTIFICADO') THEN 1 END) AS licencias,
+            COUNT(CASE WHEN COALESCE(ea.cuenta_como_falta, FALSE) = TRUE
+                         OR UPPER(COALESCE(ea.codigo, '')) IN ('FALTA', 'F', 'AUSENTE') THEN 1 END) AS faltas
+        FROM sgetecba.sesiones_asistencia sa
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        JOIN sgetecba.detalle_asistencia da ON da.sesion_asistencia_id = sa.id AND da.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+        WHERE {where_sql}
+        GROUP BY c.id, c.nombre
+        ORDER BY faltas DESC, carrera_nombre ASC
+    """)
+    carrera_rows = db.execute(carrera_sql, params).mappings().all()
+    por_carrera = []
+    for r in carrera_rows:
+        tot = int(r["total_registros"] or 0)
+        faltas = int(r["faltas"] or 0)
+        pct = round(((tot - faltas) * 100.0 / tot), 1) if tot > 0 else 100.0
+        por_carrera.append({
+            "carrera_id": r["carrera_id"],
+            "carrera_nombre": r["carrera_nombre"],
+            "total_registros": tot,
+            "presentes": int(r["presentes"] or 0),
+            "retrasos": int(r["retrasos"] or 0),
+            "licencias": int(r["licencias"] or 0),
+            "faltas": faltas,
+            "porcentaje_asistencia": pct,
+        })
+
+    # 2. Nómina de estudiantes en riesgo (>= min_faltas, o >= 1 si es consulta de un solo día)
+    umbral_efectivo = 1 if (fecha_inicio and fecha_fin and fecha_inicio == fecha_fin) else min_faltas
+    params["umbral_efectivo"] = umbral_efectivo
+
+    riesgo_sql = text(f"""
+        SELECT
+            e.id AS estudiante_id,
+            e.nombre_completo,
+            e.cedula_identidad,
+            COALESCE(e.phone, '') AS phone,
+            COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+            asig.nombre AS asignatura_nombre,
+            COUNT(da.id) AS total_sesiones,
+            COUNT(CASE WHEN UPPER(COALESCE(ea.codigo, '')) IN ('PRESENTE', 'P') THEN 1 END) AS presentes,
+            COUNT(CASE WHEN UPPER(COALESCE(ea.codigo, '')) IN ('RETRASO', 'R', 'TARDANZA') THEN 1 END) AS retrasos,
+            COUNT(CASE WHEN UPPER(COALESCE(ea.codigo, '')) IN ('LICENCIA', 'L', 'JUSTIFICADO') THEN 1 END) AS licencias,
+            COUNT(CASE WHEN COALESCE(ea.cuenta_como_falta, FALSE) = TRUE
+                         OR UPPER(COALESCE(ea.codigo, '')) IN ('FALTA', 'F', 'AUSENTE') THEN 1 END) AS faltas
+        FROM sgetecba.sesiones_asistencia sa
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
+        JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        JOIN sgetecba.detalle_asistencia da ON da.sesion_asistencia_id = sa.id AND da.eliminado_en IS NULL
+        JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id AND e.eliminado_en IS NULL
+        LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+        WHERE {where_sql}
+        GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.phone, c.nombre, asig.nombre
+        HAVING COUNT(CASE WHEN COALESCE(ea.cuenta_como_falta, FALSE) = TRUE
+                            OR UPPER(COALESCE(ea.codigo, '')) IN ('FALTA', 'F', 'AUSENTE') THEN 1 END) >= :umbral_efectivo
+        ORDER BY faltas DESC, e.nombre_completo ASC
+    """)
+    riesgo_rows = db.execute(riesgo_sql, params).mappings().all()
+    estudiantes_riesgo = []
+    for r in riesgo_rows:
+        tot = int(r["total_sesiones"] or 0)
+        faltas = int(r["faltas"] or 0)
+        pct = round(((tot - faltas) * 100.0 / tot), 1) if tot > 0 else 100.0
+        estudiantes_riesgo.append({
+            "estudiante_id": r["estudiante_id"],
+            "nombre_completo": r["nombre_completo"],
+            "cedula_identidad": r["cedula_identidad"],
+            "phone": r["phone"],
+            "carrera_nombre": r["carrera_nombre"],
+            "asignatura_nombre": r["asignatura_nombre"],
+            "total_sesiones": tot,
+            "presentes": int(r["presentes"] or 0),
+            "retrasos": int(r["retrasos"] or 0),
+            "licencias": int(r["licencias"] or 0),
+            "faltas": faltas,
+            "porcentaje_asistencia": pct,
+        })
+
+    return {
+        "umbral_aplicado": umbral_efectivo,
+        "por_carrera": por_carrera,
+        "estudiantes_riesgo": estudiantes_riesgo,
+    }
 
 
 @router.put("/{asistencia_id}", response_model=Any)
