@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from math import ceil
 
@@ -23,7 +24,6 @@ from app.crud.docentes_crud import (
     get_docente_by_id,
     list_asignaciones,
     list_docentes,
-    reset_password_docente,
     update_docente,
 )
 from app.schemas.common import PageMeta, PaginatedResponse
@@ -208,6 +208,12 @@ def crear_docente(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(ROLE_ADMIN)),
 ) -> DocenteRead:
+    if not (data.cedula_identidad or "").strip():
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="La C.I. del docente es obligatoria.")
+    correo = (data.correo or "").strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Se requiere un correo válido para el acceso docente.")
+
     usuario_existente = db.execute(
         text("SELECT id FROM sgetecba.usuarios WHERE nombre_usuario = :u AND eliminado_en IS NULL LIMIT 1"),
         {"u": data.nombre_usuario},
@@ -447,13 +453,13 @@ def resetear_password(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(ROLE_ADMIN)),
 ) -> None:
-    if len(nueva_password) < 6:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La contraseña debe tener al menos 6 caracteres.",
-        )
-    if not reset_password_docente(db=db, docente_id=docente_id, password_hash=get_password_hash(nueva_password)):
+    docente = get_docente_by_id(db=db, docente_id=docente_id)
+    if not docente:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Docente no encontrado.")
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="El acceso docente usa la C.I. registrada como contraseña. Actualice la C.I. desde la ficha del docente.",
+    )
 
 
 @router.post("/{docente_id}/cambiar-usuario", status_code=status.HTTP_204_NO_CONTENT)

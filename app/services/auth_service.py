@@ -105,7 +105,76 @@ def _quote_identifier(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
+def _authenticate_docente_by_email(db: Session, email: str, password: str) -> TokenResponse | None:
+    rows = db.execute(
+        text("""
+            SELECT u.id AS auth_id,
+                   u.nombre_usuario AS auth_username,
+                   u.nombre_completo AS auth_full_name,
+                   d.cedula_identidad AS docente_ci,
+                   r.id AS auth_role_id,
+                   r.nombre AS auth_role_name,
+                   r.codigo AS auth_role_code
+            FROM sgetecba.docentes d
+            JOIN sgetecba.usuarios u ON u.id = d.usuario_id
+            JOIN sgetecba.usuario_roles ur ON ur.usuario_id = u.id
+            JOIN sgetecba.roles r ON r.id = ur.rol_id AND UPPER(r.codigo) = 'DOCENTE'
+            WHERE d.eliminado_en IS NULL
+              AND COALESCE(d.activo, TRUE) = TRUE
+              AND u.eliminado_en IS NULL
+              AND COALESCE(u.activo, TRUE) = TRUE
+              AND (
+                  LOWER(TRIM(COALESCE(d.correo, ''))) = LOWER(:email)
+                  OR LOWER(TRIM(COALESCE(u.correo, ''))) = LOWER(:email)
+              )
+            LIMIT 2
+        """),
+        {"email": email},
+    ).mappings().all()
+
+    if not rows:
+        return None
+
+    if len(rows) != 1:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
+
+    row = rows[0]
+    docente_ci = str(row.get("docente_ci") or "").strip()
+    if not docente_ci or not password.strip() or password.strip() != docente_ci:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
+
+    role_code = str(row.get("auth_role_code") or "DOCENTE").upper()
+    role_name = str(row.get("auth_role_name") or "Docente")
+    token = create_access_token(
+        subject=email,
+        extra_claims={
+            "user_id": row.get("auth_id"),
+            "role": row.get("auth_role_id"),
+            "role_code": role_code,
+            "role_name": role_name,
+        },
+    )
+    return TokenResponse(
+        access_token=token,
+        user=UserSummary(
+            id=row.get("auth_id"),
+            usuario_login=email,
+            nombre_completo=str(row.get("auth_full_name") or row.get("auth_username") or email),
+            role_id=row.get("auth_role_id"),
+            rol_codigo=role_code,
+            rol_nombre=role_name,
+            permisos=[],
+        ),
+    )
+
+
 def authenticate_user(db: Session, username: str, password: str) -> TokenResponse:
+    clean_username = username.strip()
+    if "@" in clean_username:
+        docente_response = _authenticate_docente_by_email(db, clean_username, password)
+        if docente_response:
+            return docente_response
+
     mapping = _resolve_auth_mapping()
     id_column = _quote_identifier(str(mapping["id"]))
     username_column = _quote_identifier(str(mapping["username"]))
@@ -221,7 +290,7 @@ def authenticate_user(db: Session, username: str, password: str) -> TokenRespons
         + " AND ".join(where_clauses)
         + " LIMIT 1"
     )
-    row = db.execute(sql, {"username": username}).mappings().first()
+    row = db.execute(sql, {"username": clean_username}).mappings().first()
 
     if not row:
         clean_user = username.strip()
@@ -308,6 +377,21 @@ def authenticate_user(db: Session, username: str, password: str) -> TokenRespons
 
     role_name = str(row.get("auth_role_name")) if row.get("auth_role_name") else None
     role_code = str(row.get("auth_role_code")).upper() if row.get("auth_role_code") else None
+
+    is_docente = db.execute(
+        text("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM sgetecba.usuario_roles ur
+                JOIN sgetecba.roles r ON r.id = ur.rol_id
+                WHERE ur.usuario_id = :user_id
+                  AND UPPER(r.codigo) = 'DOCENTE'
+            )
+        """),
+        {"user_id": row.get("auth_id")},
+    ).scalar()
+    if is_docente or role_code == "DOCENTE":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
 
     token = create_access_token(
         subject=str(row.get("auth_username")),

@@ -652,3 +652,173 @@ def admin_por_oferta(
         "docente_nombre": oferta["docente_nombre"],
         "estudiantes": list(estudiantes.values()),
     }
+
+
+def _ensure_desglose_table(db: Session) -> None:
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS sgetecba.desglose_notas (
+            id SERIAL PRIMARY KEY,
+            oferta_asignatura_id INTEGER NOT NULL,
+            estudiante_id INTEGER NOT NULL,
+            p1_json TEXT NOT NULL DEFAULT '{}',
+            p2_json TEXT NOT NULL DEFAULT '{}',
+            p3_json TEXT NOT NULL DEFAULT '{}',
+            ef_json TEXT NOT NULL DEFAULT '{}',
+            instancia TEXT NOT NULL DEFAULT '',
+            p1_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            p2_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            p3_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            ef_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            nota_final NUMERIC(6,2) NOT NULL DEFAULT 0,
+            actualizado_en TIMESTAMP NOT NULL DEFAULT NOW(),
+            UNIQUE (oferta_asignatura_id, estudiante_id)
+        )
+    """))
+    db.commit()
+
+
+@router.get("/desglose/{oferta_id}", summary="Obtener desglose de notas guardado de una oferta")
+def get_desglose_notas(
+    oferta_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CALIFICACION_READ_ROLES)),
+) -> list[dict]:
+    import json
+    _ensure_desglose_table(db)
+    rows = db.execute(
+        text("""
+            SELECT estudiante_id, p1_json, p2_json, p3_json, ef_json,
+                   instancia, p1_locked, p2_locked, p3_locked, ef_locked, nota_final
+            FROM sgetecba.desglose_notas
+            WHERE oferta_asignatura_id = :oid
+        """),
+        {"oid": oferta_id},
+    ).mappings().all()
+
+    def _parse(raw: str | None) -> dict:
+        try:
+            return json.loads(raw or "{}")
+        except Exception:
+            return {}
+
+    return [
+        {
+            "estudiante_id": int(r["estudiante_id"]),
+            "p1": _parse(r["p1_json"]),
+            "p2": _parse(r["p2_json"]),
+            "p3": _parse(r["p3_json"]),
+            "ef": _parse(r["ef_json"]),
+            "instancia": r["instancia"] or "",
+            "p1_locked": bool(r["p1_locked"]),
+            "p2_locked": bool(r["p2_locked"]),
+            "p3_locked": bool(r["p3_locked"]),
+            "ef_locked": bool(r["ef_locked"]),
+            "nota_final": float(r["nota_final"] or 0),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/desglose/{oferta_id}", summary="Guardar desglose de notas y sincronizar nota final")
+def save_desglose_notas(
+    oferta_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    user: dict = Depends(require_roles(*CALIFICACION_WRITE_ROLES)),
+) -> dict:
+    import json
+    _ensure_desglose_table(db)
+    items = payload.get("items") or []
+    uid = user.get("user_id")
+
+    for it in items:
+        eid = int(it["estudiante_id"])
+        nota_final = float(it.get("nota_final") or 0)
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.desglose_notas (
+                    oferta_asignatura_id, estudiante_id,
+                    p1_json, p2_json, p3_json, ef_json, instancia,
+                    p1_locked, p2_locked, p3_locked, ef_locked,
+                    nota_final, actualizado_en
+                )
+                VALUES (
+                    :oid, :eid,
+                    :p1, :p2, :p3, :ef, :inst,
+                    :p1l, :p2l, :p3l, :efl,
+                    :nf, NOW()
+                )
+                ON CONFLICT (oferta_asignatura_id, estudiante_id)
+                DO UPDATE SET
+                    p1_json = EXCLUDED.p1_json,
+                    p2_json = EXCLUDED.p2_json,
+                    p3_json = EXCLUDED.p3_json,
+                    ef_json = EXCLUDED.ef_json,
+                    instancia = EXCLUDED.instancia,
+                    p1_locked = EXCLUDED.p1_locked,
+                    p2_locked = EXCLUDED.p2_locked,
+                    p3_locked = EXCLUDED.p3_locked,
+                    ef_locked = EXCLUDED.ef_locked,
+                    nota_final = EXCLUDED.nota_final,
+                    actualizado_en = NOW()
+            """),
+            {
+                "oid": oferta_id,
+                "eid": eid,
+                "p1": json.dumps(it.get("p1") or {}),
+                "p2": json.dumps(it.get("p2") or {}),
+                "p3": json.dumps(it.get("p3") or {}),
+                "ef": json.dumps(it.get("ef") or {}),
+                "inst": str(it.get("instancia") or ""),
+                "p1l": bool(it.get("p1_locked", False)),
+                "p2l": bool(it.get("p2_locked", False)),
+                "p3l": bool(it.get("p3_locked", False)),
+                "efl": bool(it.get("ef_locked", False)),
+                "nf": nota_final,
+            },
+        )
+
+        # Sincronizar con sgetecba.calificaciones (tipo_nota = 'FINAL') para Estudiante y Administrador
+        if it.get("sync_final", True):
+            insc_id = db.execute(
+                text("""
+                    SELECT id FROM sgetecba.inscripciones
+                    WHERE oferta_asignatura_id = :oid AND estudiante_id = :eid
+                      AND eliminado_en IS NULL AND activo = true
+                    ORDER BY id DESC LIMIT 1
+                """),
+                {"oid": oferta_id, "eid": eid},
+            ).scalar()
+            if insc_id:
+                aprobado = nota_final >= 51.0
+                existing_cal = db.execute(
+                    text("""
+                        SELECT id FROM sgetecba.calificaciones
+                        WHERE inscripcion_id = :iid AND UPPER(tipo_nota) = 'FINAL'
+                          AND eliminado_en IS NULL
+                        ORDER BY id DESC LIMIT 1
+                    """),
+                    {"iid": insc_id},
+                ).scalar()
+                if existing_cal:
+                    db.execute(
+                        text("""
+                            UPDATE sgetecba.calificaciones
+                            SET valor = :val, aprobado = :apr, registrado_por = :uid, fecha_registro = NOW()
+                            WHERE id = :cid
+                        """),
+                        {"val": nota_final, "apr": aprobado, "uid": uid, "cid": existing_cal},
+                    )
+                else:
+                    db.execute(
+                        text("""
+                            INSERT INTO sgetecba.calificaciones (
+                                inscripcion_id, tipo_nota, valor, aprobado, registrado_por, fecha_registro, activo
+                            )
+                            VALUES (:iid, 'FINAL', :val, :apr, :uid, NOW(), true)
+                        """),
+                        {"iid": insc_id, "val": nota_final, "apr": aprobado, "uid": uid},
+                    )
+
+    db.commit()
+    return {"ok": True, "actualizados": len(items)}

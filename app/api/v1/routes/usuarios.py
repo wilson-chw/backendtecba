@@ -199,7 +199,15 @@ def actualizar_usuario(
 ) -> UsuarioRead:
     existing = db.execute(
         text("""
-            SELECT u.id, r.codigo AS rol_codigo
+            SELECT u.id,
+                   r.codigo AS rol_codigo,
+                   EXISTS (
+                       SELECT 1
+                       FROM sgetecba.usuario_roles ur_doc
+                       JOIN sgetecba.roles r_doc ON r_doc.id = ur_doc.rol_id
+                       WHERE ur_doc.usuario_id = u.id
+                         AND UPPER(r_doc.codigo) = 'DOCENTE'
+                   ) AS es_docente
             FROM sgetecba.usuarios u
             LEFT JOIN sgetecba.usuario_roles ur ON ur.usuario_id = u.id
             LEFT JOIN sgetecba.roles r ON r.id = ur.rol_id
@@ -320,6 +328,11 @@ def cambiar_password(
 
     if existing["rol_codigo"] == ROLE_ADMIN:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No se puede cambiar la contraseña de usuarios ADMIN.")
+    if existing["es_docente"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="El acceso docente usa la C.I. registrada como contraseña. Actualice la C.I. desde la ficha del docente.",
+        )
 
     db.execute(
         text("UPDATE sgetecba.usuarios SET hash_contrasena = :hash, actualizado_en = NOW() WHERE id = :uid"),

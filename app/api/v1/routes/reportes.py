@@ -1453,19 +1453,43 @@ def _parse_dashboard_filters(
     periodo_id: int | None,
     carrera_id: int | None = None,
     search: str | None = None,
+    periodo_ids: list[int] | None = None,
+    carrera_ids: list[int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Construye las cláusulas WHERE y parámetros seguros para el Dashboard Académico."""
     clauses = ["m.eliminado_en IS NULL", "m.activo = true"]
     params: dict[str, Any] = {}
 
-    if periodo_id and periodo_id > 0:
+    if periodo_ids is not None:
+        valid_periodo_ids = list(dict.fromkeys(pid for pid in periodo_ids if pid > 0))
+        if valid_periodo_ids:
+            placeholders = []
+            for index, pid in enumerate(valid_periodo_ids):
+                key = f"periodo_id_{index}"
+                placeholders.append(f":{key}")
+                params[key] = pid
+            clauses.append(f"m.periodo_academico_id IN ({', '.join(placeholders)})")
+        else:
+            clauses.append("1 = 0")
+    elif periodo_id and periodo_id > 0:
         clauses.append("m.periodo_academico_id = :periodo_id")
         params["periodo_id"] = periodo_id
     elif modalidad_id and modalidad_id > 0:
         clauses.append("pa.modalidad_academica_id = :modalidad_id")
         params["modalidad_id"] = modalidad_id
 
-    if carrera_id and carrera_id > 0:
+    if carrera_ids is not None:
+        valid_carrera_ids = list(dict.fromkeys(cid for cid in carrera_ids if cid > 0))
+        if valid_carrera_ids:
+            placeholders = []
+            for index, cid in enumerate(valid_carrera_ids):
+                key = f"carrera_id_{index}"
+                placeholders.append(f":{key}")
+                params[key] = cid
+            clauses.append(f"m.carrera_id IN ({', '.join(placeholders)})")
+        else:
+            clauses.append("1 = 0")
+    elif carrera_id and carrera_id > 0:
         clauses.append("m.carrera_id = :carrera_id")
         params["carrera_id"] = carrera_id
 
@@ -1522,12 +1546,16 @@ def dashboard_academico_filtros(
 def dashboard_academico_resumen(
     modalidad_id: int | None = Query(default=None),
     periodo_id: int | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
     carrera_id: int | None = Query(default=None),
+    carrera_ids: list[int] | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> dict[str, Any]:
     """Calcula los 4 KPIs principales, gráficos por carrera, distribución de estados y evolución."""
-    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id)
+    where_sql, params = _parse_dashboard_filters(
+        modalidad_id, periodo_id, carrera_id, periodo_ids=periodo_ids, carrera_ids=carrera_ids
+    )
 
     # 1. Total inscritos únicos y total carreras con estudiantes
     q_kpis = f"""
@@ -1577,10 +1605,14 @@ def dashboard_academico_resumen(
     # Variación respecto al periodo anterior
     variacion_pct: float | None = None
     desc_variacion = "Todos los períodos considerados"
-    if periodo_id and periodo_id > 0:
+    periodo_para_variacion = periodo_id
+    if periodo_ids is not None:
+        valid_periodo_ids = list(dict.fromkeys(pid for pid in periodo_ids if pid > 0))
+        periodo_para_variacion = valid_periodo_ids[0] if len(valid_periodo_ids) == 1 else None
+    if periodo_para_variacion and periodo_para_variacion > 0:
         curr_per = db.execute(
             text("SELECT id, modalidad_academica_id, fecha_inicio FROM sgetecba.periodos_academicos WHERE id = :pid"),
-            {"pid": periodo_id},
+            {"pid": periodo_para_variacion},
         ).mappings().first()
         if curr_per:
             ant_per = db.execute(
@@ -1593,7 +1625,7 @@ def dashboard_academico_resumen(
                     ORDER BY id DESC
                     LIMIT 1
                 """),
-                {"mid": curr_per["modalidad_academica_id"], "curr_id": periodo_id},
+                {"mid": curr_per["modalidad_academica_id"], "curr_id": periodo_para_variacion},
             ).mappings().first()
             if ant_per:
                 prev_insc = db.execute(
@@ -1709,13 +1741,25 @@ def dashboard_academico_resumen(
 @router.get("/dashboard-academico/comparativa-periodo", summary="Nómina y métricas de carreras por período para comparativa")
 def dashboard_academico_comparativa_periodo(
     periodo_id: int | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> dict[str, Any]:
     """Retorna las carreras con estudiantes matriculados, regulares, becados, activos, abandonos y congelados para un período específico."""
     filtro_periodo = ""
     params: dict[str, Any] = {}
-    if periodo_id and periodo_id > 0:
+    if periodo_ids is not None:
+        valid_periodo_ids = list(dict.fromkeys(pid for pid in periodo_ids if pid > 0))
+        if valid_periodo_ids:
+            placeholders = []
+            for index, pid in enumerate(valid_periodo_ids):
+                key = f"periodo_id_{index}"
+                placeholders.append(f":{key}")
+                params[key] = pid
+            filtro_periodo = f"AND m.periodo_academico_id IN ({', '.join(placeholders)})"
+        else:
+            filtro_periodo = "AND 1 = 0"
+    elif periodo_id and periodo_id > 0:
         filtro_periodo = "AND m.periodo_academico_id = :periodo_id"
         params["periodo_id"] = periodo_id
 
@@ -1780,6 +1824,7 @@ def dashboard_academico_comparativa_periodo(
     ]
     return {
         "periodo_id": periodo_id,
+        "periodo_ids": periodo_ids,
         "carreras": carreras,
     }
 
@@ -1789,7 +1834,9 @@ def dashboard_academico_estudiantes(
     tipo: str = Query("inscritos", pattern="^(inscritos|abandonos|activos|congelados|retirados|inactivos|licencias)$"),
     modalidad_id: int | None = Query(default=None),
     periodo_id: int | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
     carrera_id: int | None = Query(default=None),
+    carrera_ids: list[int] | None = Query(default=None),
     search: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=500),
@@ -1797,7 +1844,9 @@ def dashboard_academico_estudiantes(
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> dict[str, Any]:
     """Retorna los estudiantes para las pestañas (inscritos, abandonos, activos, congelados, retirados, inactivos, licencias) con filtros y paginación."""
-    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id, search)
+    where_sql, params = _parse_dashboard_filters(
+        modalidad_id, periodo_id, carrera_id, search, periodo_ids, carrera_ids
+    )
 
     if tipo == "inscritos":
         extra_inscritos = """
@@ -2017,13 +2066,17 @@ def dashboard_academico_exportar_pdf(
     tipo: str = Query("inscritos", pattern="^(inscritos|abandonos|activos|congelados|retirados|inactivos|licencias)$"),
     modalidad_id: int | None = Query(default=None),
     periodo_id: int | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
     carrera_id: int | None = Query(default=None),
+    carrera_ids: list[int] | None = Query(default=None),
     search: str | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> Response:
     """Genera un archivo PDF oficial con el formato institucional TECBA."""
-    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id, search)
+    where_sql, params = _parse_dashboard_filters(
+        modalidad_id, periodo_id, carrera_id, search, periodo_ids, carrera_ids
+    )
 
     # Nombres de filtros para el encabezado
     mod_nombre = "Todas"
@@ -2032,12 +2085,44 @@ def dashboard_academico_exportar_pdf(
         if m_row:
             mod_nombre = m_row
     per_nombre = "Todos"
-    if periodo_id and periodo_id > 0:
+    if periodo_ids is not None:
+        valid_periodo_ids = list(dict.fromkeys(pid for pid in periodo_ids if pid > 0))
+        if valid_periodo_ids:
+            placeholders = []
+            periodo_params: dict[str, int] = {}
+            for index, pid in enumerate(valid_periodo_ids):
+                key = f"periodo_id_{index}"
+                placeholders.append(f":{key}")
+                periodo_params[key] = pid
+            nombres = db.execute(
+                text(f"SELECT nombre FROM sgetecba.periodos_academicos WHERE id IN ({', '.join(placeholders)}) ORDER BY fecha_inicio ASC NULLS LAST, id ASC"),
+                periodo_params,
+            ).scalars().all()
+            per_nombre = ", ".join(nombres) if nombres else "Ninguno"
+        else:
+            per_nombre = "Ninguno"
+    elif periodo_id and periodo_id > 0:
         p_row = db.execute(text("SELECT nombre FROM sgetecba.periodos_academicos WHERE id = :id"), {"id": periodo_id}).scalar()
         if p_row:
             per_nombre = p_row
     carr_nombre = "Todas"
-    if carrera_id and carrera_id > 0:
+    if carrera_ids is not None:
+        valid_carrera_ids = list(dict.fromkeys(cid for cid in carrera_ids if cid > 0))
+        if valid_carrera_ids:
+            placeholders = []
+            carrera_params: dict[str, int] = {}
+            for index, cid in enumerate(valid_carrera_ids):
+                key = f"carrera_id_{index}"
+                placeholders.append(f":{key}")
+                carrera_params[key] = cid
+            nombres = db.execute(
+                text(f"SELECT nombre FROM sgetecba.carreras WHERE id IN ({', '.join(placeholders)}) ORDER BY nombre ASC"),
+                carrera_params,
+            ).scalars().all()
+            carr_nombre = ", ".join(nombres) if nombres else "Ninguna"
+        else:
+            carr_nombre = "Ninguna"
+    elif carrera_id and carrera_id > 0:
         c_row = db.execute(text("SELECT nombre FROM sgetecba.carreras WHERE id = :id"), {"id": carrera_id}).scalar()
         if c_row:
             carr_nombre = c_row
@@ -2226,7 +2311,9 @@ def dashboard_academico_exportar_excel(
     tipo: str = Query("inscritos", pattern="^(inscritos|abandonos|activos|congelados|retirados|inactivos|licencias)$"),
     modalidad_id: int | None = Query(default=None),
     periodo_id: int | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
     carrera_id: int | None = Query(default=None),
+    carrera_ids: list[int] | None = Query(default=None),
     search: str | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
@@ -2235,7 +2322,9 @@ def dashboard_academico_exportar_excel(
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
-    where_sql, params = _parse_dashboard_filters(modalidad_id, periodo_id, carrera_id, search)
+    where_sql, params = _parse_dashboard_filters(
+        modalidad_id, periodo_id, carrera_id, search, periodo_ids, carrera_ids
+    )
 
     if tipo == "inscritos":
         sheet_title = "Inscritos"

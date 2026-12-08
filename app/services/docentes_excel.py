@@ -121,12 +121,11 @@ def generar_plantilla_docentes() -> bytes:
         "",
         "1. Complete una fila por docente en la hoja 'Docentes'.",
         "2. No modifique ni elimine los encabezados de la primera fila.",
-        "3. Son obligatorios: Nombres, Apellidos y Cédula de identidad.",
+        "3. Son obligatorios: Nombres, Apellidos, Cédula de identidad y Correo electrónico.",
         "4. 'Expedido' corresponde al lugar de emisión del carnet (ejemplo: CB, LP, OR).",
         "5. El campo Activo acepta SI o NO.",
         "6. El Código docente es opcional; si se completa, no debe repetirse.",
-        "7. La importación crea la ficha académica del docente sin usuario de login.",
-        "   Luego se puede vincular/editar desde la pestaña de usuarios o con 'Sincronizar desde Usuarios'.",
+        "7. El docente ingresa al sistema con el correo registrado y su C.I. como contraseña.",
         "8. Las cédulas, códigos o correos duplicados serán rechazados y se informarán al finalizar.",
         "9. Guarde el archivo en formato .xlsx antes de importarlo.",
     ]
@@ -254,16 +253,15 @@ def importar_docentes_excel(db: Session, file_bytes: bytes) -> dict[str, Any]:
             codigo = _text(valor(row, "codigo_docente"))
             codigo_doc = codigo.strip().upper() if codigo else None
             correo = _text(valor(row, "correo"))
-            if correo:
-                correo = correo.strip().lower().replace("\xa0", "").strip()
-                if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", correo):
-                    correo = None
+            if not correo:
+                raise ValueError("El correo electrónico es obligatorio para el acceso docente.")
+            correo = correo.strip().lower().replace("\xa0", "").strip()
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", correo):
+                raise ValueError("El correo electrónico no tiene un formato válido.")
 
-            # Credenciales automáticas:
-            # Usuario = CI
-            # Contraseña = Código docente (o el CI si no tiene código)
+            # El login docente se valida por correo y C.I.
             nombre_usuario = cedula
-            clave_acceso = codigo_doc if codigo_doc else cedula
+            clave_acceso = cedula
             nombre_completo = f"{nombres} {apellidos}".strip()
 
             # Buscar o crear usuario en sgetecba.usuarios
@@ -280,7 +278,7 @@ def importar_docentes_excel(db: Session, file_bytes: bytes) -> dict[str, Any]:
                     {"c": correo_usuario, "uid": u_row[0] if u_row else 0},
                 ).first()
                 if colision_u:
-                    correo_usuario = None
+                    raise ValueError("El correo ya está asociado a otra cuenta de usuario.")
 
             if u_row:
                 usuario_id = u_row[0]
@@ -352,7 +350,7 @@ def importar_docentes_excel(db: Session, file_bytes: bytes) -> dict[str, Any]:
                     {"c": correo_docente, "did": doc_existente[0] if doc_existente else 0},
                 ).first()
                 if colision_d:
-                    correo_docente = None
+                    raise ValueError("El correo ya está asociado a otro docente.")
 
             if doc_existente:
                 db.execute(

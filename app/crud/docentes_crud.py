@@ -231,22 +231,6 @@ def delete_docente(db: Session, docente_id: int) -> bool:
     return result.rowcount > 0
 
 
-def reset_password_docente(db: Session, docente_id: int, password_hash: str) -> bool:
-    result = db.execute(
-        text("""
-            UPDATE sgetecba.usuarios u
-            SET hash_contrasena = :hash_contrasena, actualizado_en = now()
-            FROM sgetecba.docentes d
-            WHERE d.usuario_id = u.id
-              AND d.id = :docente_id
-              AND d.eliminado_en IS NULL
-        """),
-        {"docente_id": docente_id, "hash_contrasena": password_hash},
-    )
-    db.commit()
-    return result.rowcount > 0
-
-
 def list_asignaciones(
     db: Session,
     docente_id: int | None = None,
