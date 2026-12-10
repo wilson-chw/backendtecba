@@ -2803,7 +2803,7 @@ def upsert_beca_activa(
     _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
 ) -> dict:
     # Verificar que el tipo_beca existe
-    tb = db.execute(text("SELECT id, nombre, porcentaje_descuento FROM sgetecba.tipos_beca WHERE id = :id AND activo = true"), {"id": payload.tipo_beca_id}).first()
+    tb = db.execute(text("SELECT id, nombre, porcentaje_descuento, codigo FROM sgetecba.tipos_beca WHERE id = :id AND activo = true"), {"id": payload.tipo_beca_id}).first()
     if not tb:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tipo de beca inválido.")
 
@@ -2827,14 +2827,60 @@ def upsert_beca_activa(
     db.execute(text("UPDATE sgetecba.becas_estudiante SET activo = false, eliminado_en = NOW() WHERE estudiante_id = :eid AND activo = true AND eliminado_en IS NULL"), {"eid": estudiante_id})
 
     porcentaje = payload.porcentaje_real if payload.porcentaje_real is not None else float(tb[2])
+    condicion = "BECADO_INSTITUCIONAL" if (tb[3] or "").upper() == "INSTITUCIONAL" else "BECADO"
 
     row = db.execute(text("""
-        INSERT INTO sgetecba.becas_estudiante (estudiante_id, tipo_beca_id, porcentaje_real, activo, creado_en, actualizado_en)
-        VALUES (:eid, :tipo_beca_id, :porcentaje, true, NOW(), NOW())
+        INSERT INTO sgetecba.becas_estudiante
+            (estudiante_id, tipo_beca_id, porcentaje_real, activo, condicion, creado_en, actualizado_en)
+        VALUES (:eid, :tipo_beca_id, :porcentaje, true, :condicion, NOW(), NOW())
         RETURNING id
-    """), {"eid": estudiante_id, "tipo_beca_id": payload.tipo_beca_id, "porcentaje": porcentaje}).scalar_one()
+    """), {
+        "eid": estudiante_id,
+        "tipo_beca_id": payload.tipo_beca_id,
+        "porcentaje": porcentaje,
+        "condicion": condicion,
+    }).scalar_one()
     db.commit()
-    return {"id": row, "tipo_beca_id": payload.tipo_beca_id, "tipo_beca_nombre": tb[1], "porcentaje_real": porcentaje}
+    return {"id": row, "tipo_beca_id": payload.tipo_beca_id, "tipo_beca_nombre": tb[1], "porcentaje_real": porcentaje, "condicion": condicion}
+
+
+@router.post("/{estudiante_id}/beca-activa/documento", status_code=status.HTTP_200_OK)
+async def upload_beca_activa_documento(
+    estudiante_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES, ROLE_ADMIN_CAJERA, ROLE_DIRECCION)),
+):
+    """Sube la carta o documento de respaldo (PDF/imagen) para la beca activa del estudiante."""
+    import os
+    from pathlib import Path
+    upload_dir = Path("uploads/becas")
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    ext = os.path.splitext(file.filename or "")[1] or ".pdf"
+    fname = f"beca_{estudiante_id}_{int(datetime.now().timestamp())}{ext}"
+    fpath = upload_dir / fname
+    content = await file.read()
+    fpath.write_bytes(content)
+    db.execute(text("ALTER TABLE sgetecba.becas_estudiante ADD COLUMN IF NOT EXISTS carta_respaldo_url TEXT"))
+
+    db.execute(
+        text("""
+            UPDATE sgetecba.becas_estudiante
+            SET carta_respaldo_url = :url,
+                documento_url = :url,
+                documento_pendiente = false,
+                version = version + 1,
+                actualizado_en = NOW()
+            WHERE id = (
+                SELECT id FROM sgetecba.becas_estudiante
+                WHERE estudiante_id = :eid AND activo = TRUE AND eliminado_en IS NULL
+                ORDER BY id DESC LIMIT 1
+            )
+        """),
+        {"url": f"/uploads/becas/{fname}", "eid": estudiante_id},
+    )
+    db.commit()
+    return {"ok": True, "url": f"/uploads/becas/{fname}"}
 
 
 @router.delete("/{estudiante_id}/beca-activa", status_code=status.HTTP_204_NO_CONTENT)

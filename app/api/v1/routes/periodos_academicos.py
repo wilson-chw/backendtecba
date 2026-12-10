@@ -673,24 +673,29 @@ def eliminar_periodo(
     if not existente:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Período no encontrado.")
 
-    # 1. Verificar si existen estudiantes formalmente inscritos en este período
-    inscritos = db.execute(
+    # 1. Limpiar notas y dependencias del período antes de borrarlo
+    db.execute(
         text("""
-            SELECT COUNT(i.id) FROM sgetecba.inscripciones i
-            JOIN sgetecba.ofertas_asignaturas o ON o.id = i.oferta_asignatura_id
-            WHERE o.periodo_academico_id = :id
-              AND i.eliminado_en IS NULL
+            DELETE FROM sgetecba.desglose_notas
+            WHERE oferta_asignatura_id IN (
+                SELECT id FROM sgetecba.ofertas_asignaturas WHERE periodo_academico_id = :id
+            )
         """),
         {"id": periodo_id},
-    ).scalar() or 0
+    )
+    db.execute(
+        text("""
+            DELETE FROM sgetecba.calificaciones
+            WHERE inscripcion_id IN (
+                SELECT i.id FROM sgetecba.inscripciones i
+                JOIN sgetecba.ofertas_asignaturas o ON o.id = i.oferta_asignatura_id
+                WHERE o.periodo_academico_id = :id
+            )
+        """),
+        {"id": periodo_id},
+    )
 
-    if inscritos > 0:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"No se puede eliminar: el período tiene {inscritos} alumnos inscritos en sus materias. Para cerrarlo, simplemente desactívalo.",
-        )
-
-    # 2. Limpiar también inscripciones borradas lógicamente, matrículas,
+    # 2. Limpiar también inscripciones, matrículas,
     #    planificación, docentes y horarios antes de borrar el período.
     _limpiar_dependencias_periodo(db, periodo_id)
 

@@ -13,7 +13,7 @@ from app.core.roles import ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
 from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
 from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
-from app.services.padron_deudores_pdf import generar_padron_deudores_pdf
+from app.services.padron_deudores_pdf import generar_padron_deudores_pdf, generar_padron_estudiantes_pdf
 from app.services.reporte_cobros_cajera_pdf import generar_reporte_cobros_cajera_pdf
 
 router = APIRouter()
@@ -359,8 +359,17 @@ def dashboard_caja(
             AND p.eliminado_en IS NULL
         LEFT JOIN sgetecba.carreras c ON c.id = COALESCE(p.carrera_id, m.carrera_id, e.carrera_id)
         LEFT JOIN LATERAL (
-            SELECT be.id, be.condicion
+            SELECT be.id,
+                   COALESCE(
+                       be.condicion,
+                       CASE tb.codigo
+                           WHEN 'SOCIAL_GOBIERNO' THEN 'BECADO'
+                           WHEN 'INSTITUCIONAL' THEN 'BECADO_INSTITUCIONAL'
+                           ELSE 'BECADO'
+                       END
+                   ) AS condicion
             FROM sgetecba.becas_estudiante be
+            JOIN sgetecba.tipos_beca tb ON tb.id = be.tipo_beca_id
             WHERE be.estudiante_id = e.id AND be.activo = true AND be.eliminado_en IS NULL
             ORDER BY be.id DESC LIMIT 1
         ) b ON TRUE
@@ -441,7 +450,12 @@ def dashboard_caja(
             saldo_real_acum += t_saldo  # Solo los INSCRITOS generan deuda real activa
             if plan_id:
                 inscritos_con_plan_count += 1
-            if cond == "REGULAR":
+            # La segmentación regular/becado solo aplica a estudiantes activos (inscritos).
+            if cond == "BECADO":
+                becados_social_count += 1
+            elif cond == "BECADO_INSTITUCIONAL":
+                becados_institucional_count += 1
+            else:
                 regulares_count += 1
         elif st_code == "ABANDONO":
             abandonos_count += 1
@@ -449,11 +463,6 @@ def dashboard_caja(
             congelados_count += 1
         elif st_code == "PREINSCRITO":
             preinscritos_count += 1
-
-        if cond == "BECADO":
-            becados_social_count += 1
-        elif cond == "BECADO_INSTITUCIONAL":
-            becados_institucional_count += 1
 
         # Acumulación por Carrera
         cid = int(r["carrera_id"]) if r["carrera_id"] else 0
@@ -487,7 +496,7 @@ def dashboard_caja(
         elif st_code == "CONGELADO":
             c_entry["congelados"] += 1
 
-        if cond in ("BECADO", "BECADO_INSTITUCIONAL"):
+        if st_code == "INSCRITO" and cond in ("BECADO", "BECADO_INSTITUCIONAL"):
             c_entry["becados"] += 1
 
         if plan_id:
@@ -1347,6 +1356,8 @@ def obtener_beca_estudiante(
                            ELSE 'BECADO'
                        END
                    ) AS condicion,
+                   COALESCE(NULLIF(be.porcentaje_real, 0), tb.porcentaje_descuento, 0) AS porcentaje_real,
+                   COALESCE(tb.porcentaje_descuento, 0) AS porcentaje_descuento,
                    be.carrera_id, c.nombre AS carrera_nombre,
                    be.periodo_academico_id, pa.nombre AS periodo_nombre,
                    be.documento_url, be.documento_pendiente, be.observacion,
@@ -3205,9 +3216,6 @@ def reporte_morosidad(
         total_pagado_val = float(r["total_pagado"] or 0)
         saldo_val = float(r["saldo"] or 0)
 
-        total_plan_global += total_plan_val
-        total_pagado_global += total_pagado_val
-
         # Filtro opcional por mes o año en las cuotas vencidas
         if (mes or anio) and vencidas > 0:
             cumple_fecha = False
@@ -3306,6 +3314,11 @@ def reporte_morosidad(
         # Solo computar en mora activa exigible si NO es abandono ni congelado
         if estado_calc == "MOROSO":
             total_deuda_general += monto_mora
+
+        # Los totales se acumulan solo con los estudiantes que pasaron todos los filtros,
+        # para que las tarjetas coincidan con la nómina mostrada.
+        total_plan_global += total_plan_val
+        total_pagado_global += total_pagado_val
 
         item_data = {
             "estudiante_id": r["estudiante_id"],
@@ -4531,7 +4544,7 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     if not periodo:
         raise HTTPException(status_code=404, detail="Período académico no encontrado.")
 
-    # 1. Obtener todos los planes del período con detalles de estudiante, carrera, turno y grupo
+    # 1. Obtener todos los planes del período con detalles de estudiante, carrera, nivel, turno y grupo
     planes_raw = db.execute(
         text("""
             SELECT DISTINCT ON (ppe.id)
@@ -4544,7 +4557,11 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 COALESCE(ee.nombre, 'Activo') as estado_estudiante_nombre,
                 COALESCE(c.id, 0) as carrera_id,
                 COALESCE(c.nombre, 'Sin Carrera') as carrera_nombre,
+                COALESCE(niv.nivel_id, 0) as nivel_id,
+                COALESCE(niv.nivel_nombre, 'Sin Nivel') as nivel_nombre,
+                COALESCE(t_m.id, t_e.id, 0) as turno_id,
                 COALESCE(t_m.nombre, t_e.nombre, 'Sin Turno') as turno_nombre,
+                COALESCE(g_m.id, g_e.id, 0) as grupo_id,
                 COALESCE(g_m.codigo, g_e.codigo, 'Sin Grupo') as grupo_codigo,
                 COALESCE(ppe.total_plan, 0) as total_plan,
                 COALESCE(ppe.total_pagado, 0) as total_pagado,
@@ -4554,12 +4571,28 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
             FROM sgetecba.planes_pago_estudiante ppe
             JOIN sgetecba.estudiantes e ON e.id = ppe.estudiante_id
             LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
-            LEFT JOIN sgetecba.carreras c ON c.id = ppe.carrera_id
-            LEFT JOIN sgetecba.matriculaciones m ON m.estudiante_id = ppe.estudiante_id AND m.periodo_academico_id = ppe.periodo_academico_id
+            LEFT JOIN sgetecba.matriculaciones m
+                ON m.estudiante_id = ppe.estudiante_id
+                AND m.periodo_academico_id = ppe.periodo_academico_id
+                AND m.eliminado_en IS NULL
+            LEFT JOIN sgetecba.carreras c
+                ON c.id = COALESCE(ppe.carrera_id, m.carrera_id, e.carrera_id)
             LEFT JOIN sgetecba.turnos t_m ON t_m.id = m.turno_id
             LEFT JOIN sgetecba.turnos t_e ON t_e.id = e.turno_id
             LEFT JOIN sgetecba.grupos g_m ON g_m.id = m.grupo_id
             LEFT JOIN sgetecba.grupos g_e ON g_e.id = e.grupo_id
+            LEFT JOIN LATERAL (
+                SELECT n.id AS nivel_id, n.nombre AS nivel_nombre
+                FROM sgetecba.inscripciones ins
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = ins.oferta_asignatura_id
+                JOIN sgetecba.niveles_academicos n ON n.id = oa.nivel_academico_id
+                WHERE ins.estudiante_id = ppe.estudiante_id
+                  AND oa.periodo_academico_id = ppe.periodo_academico_id
+                  AND ins.eliminado_en IS NULL
+                  AND ins.activo = TRUE
+                ORDER BY ins.id DESC
+                LIMIT 1
+            ) niv ON TRUE
             WHERE ppe.periodo_academico_id = :pid
             ORDER BY ppe.id, m.id DESC
         """),
@@ -4601,6 +4634,11 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     congelados_count = 0
 
     deudores_list = []
+    estudiantes_padron: list[dict] = []
+    filtros_carreras: dict[int, str] = {}
+    filtros_niveles: dict[int, str] = {}
+    filtros_turnos: dict[int, str] = {}
+    filtros_grupos: dict[int, str] = {}
     # Pagos cobrados durante las fechas de los períodos seleccionados correspondientes a planes de gestiones anteriores
     # Agrupados por estudiante para desglosar en tabla por carrera y modal de detalle
     extra_ant_stmt = text("""
@@ -4672,14 +4710,57 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 "cedula_identidad": row["cedula_identidad"] or "—",
                 "carrera_id": row["carrera_id"],
                 "carrera_nombre": row["carrera_nombre"],
+                "nivel_id": int(row["nivel_id"] or 0),
+                "nivel_nombre": row["nivel_nombre"] or "Sin Nivel",
+                "turno_id": int(row["turno_id"] or 0),
                 "turno_nombre": row["turno_nombre"],
+                "grupo_id": int(row["grupo_id"] or 0),
                 "grupo_codigo": row["grupo_codigo"],
                 "total_plan": m_plan,
                 "total_pagado": m_pagado,
+                "total_beca": m_beca,
                 "saldo": m_saldo,
                 "cuotas_adeudadas": cuotas_count,
                 "estado_academico": row["estado_estudiante_nombre"],
             })
+
+        # Snapshot completo (concluidos, con deuda, abandonos y congelados) para el padrón PDF.
+        estado_padron = (
+            "CONCLUIDO" if es_concluido
+            else "ABANDONO" if es_abandono
+            else "CONGELADO" if es_congelado
+            else "CON_DEUDA"
+        )
+        estudiantes_padron.append({
+            "plan_id": row["plan_id"],
+            "estudiante_id": row["estudiante_id"],
+            "nombre_completo": row["nombre_completo"],
+            "codigo_estudiante": row["codigo_estudiante"] or "—",
+            "cedula_identidad": row["cedula_identidad"] or "—",
+            "carrera_id": int(row["carrera_id"] or 0),
+            "carrera_nombre": row["carrera_nombre"] or "Sin Carrera",
+            "nivel_id": int(row["nivel_id"] or 0),
+            "nivel_nombre": row["nivel_nombre"] or "Sin Nivel",
+            "turno_id": int(row["turno_id"] or 0),
+            "turno_nombre": row["turno_nombre"] or "Sin Turno",
+            "grupo_id": int(row["grupo_id"] or 0),
+            "grupo_codigo": row["grupo_codigo"] or "Sin Grupo",
+            "total_plan": m_plan,
+            "total_pagado": m_pagado,
+            "total_beca": m_beca,
+            "saldo": m_saldo,
+            "estado": estado_padron,
+            "estado_academico": row["estado_estudiante_nombre"],
+            "cuotas_adeudadas": cuotas_adeudadas_map.get(row["plan_id"], 0),
+        })
+
+        # Catálogos de filtros disponibles para la nómina y el padrón.
+        filtros_carreras[int(row["carrera_id"] or 0)] = row["carrera_nombre"] or "Sin Carrera"
+        filtros_niveles[int(row["nivel_id"] or 0)] = row["nivel_nombre"] or "Sin Nivel"
+        filtros_turnos[int(row["turno_id"] or 0)] = row["turno_nombre"] or "Sin Turno"
+        filtros_grupos[int(row["grupo_id"] or 0)] = (
+            f"{row['grupo_codigo'] or 'Sin Grupo'} — {row['carrera_nombre'] or 'Sin Carrera'}"
+        )
 
         # Agrupación por Carrera
         c_id = row["carrera_id"]
@@ -4822,6 +4903,21 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
         "resumen_grupos": resumen_grupos,
         "resumen_distribucion_detallada": list(distribucion_detallada_map.values()),
         "deudores_snapshot": deudores_list,
+        "estudiantes_snapshot": estudiantes_padron,
+        "filtros_disponibles": {
+            "carreras": [
+                {"id": k, "nombre": v} for k, v in sorted(filtros_carreras.items(), key=lambda kv: kv[1])
+            ],
+            "niveles": [
+                {"id": k, "nombre": v} for k, v in sorted(filtros_niveles.items(), key=lambda kv: kv[1])
+            ],
+            "turnos": [
+                {"id": k, "nombre": v} for k, v in sorted(filtros_turnos.items(), key=lambda kv: kv[1])
+            ],
+            "grupos": [
+                {"id": k, "nombre": v} for k, v in sorted(filtros_grupos.items(), key=lambda kv: kv[1])
+            ],
+        },
     }
 
 
@@ -5323,6 +5419,87 @@ def descargar_informe_consolidado_cierre_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="informe_consolidado_gestiones.pdf"'},
+    )
+
+
+@router.get("/cierres-gestion/padron-estudiantes-pdf")
+def exportar_padron_estudiantes_consolidado_pdf(
+    periodo_ids: str = Query(..., description="IDs de períodos separados por coma"),
+    carrera_id: Optional[int] = Query(default=None),
+    nivel_id: Optional[int] = Query(default=None),
+    turno_id: Optional[int] = Query(default=None),
+    grupo_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
+) -> Response:
+    """Padrón consolidado de todos los estudiantes (todos los estados) de uno o varios períodos,
+    con filtros por carrera, año/semestre, turno y grupo, y totales por sección."""
+    ids = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Debe seleccionar al menos un período.")
+
+    estudiantes: list[dict] = []
+    periodos_labels: list[str] = []
+    for pid in ids:
+        datos = _calcular_resumen_gestion_periodo(db, pid)
+        periodos_labels.append(f"{datos['periodo']['nombre']} ({datos['periodo']['codigo']})")
+        for item in datos.get("estudiantes_snapshot", []):
+            registro = dict(item)
+            registro["periodo_id"] = pid
+            registro["periodo_nombre"] = datos["periodo"]["nombre"]
+            estudiantes.append(registro)
+
+    if carrera_id is not None:
+        estudiantes = [e for e in estudiantes if int(e.get("carrera_id") or 0) == int(carrera_id)]
+    if nivel_id is not None:
+        estudiantes = [e for e in estudiantes if int(e.get("nivel_id") or 0) == int(nivel_id)]
+    if turno_id is not None:
+        estudiantes = [e for e in estudiantes if int(e.get("turno_id") or 0) == int(turno_id)]
+    if grupo_id is not None:
+        estudiantes = [e for e in estudiantes if int(e.get("grupo_id") or 0) == int(grupo_id)]
+
+    filtros: list[str] = []
+    if carrera_id is not None:
+        nombre = db.execute(
+            text("SELECT nombre FROM sgetecba.carreras WHERE id = :id"),
+            {"id": int(carrera_id)},
+        ).scalar()
+        filtros.append(f"Carrera: {nombre or carrera_id}")
+    if nivel_id is not None:
+        nombre = db.execute(
+            text("SELECT nombre FROM sgetecba.niveles_academicos WHERE id = :id"),
+            {"id": int(nivel_id)},
+        ).scalar()
+        filtros.append(f"Año / Semestre: {nombre or nivel_id}")
+    if turno_id is not None:
+        nombre = db.execute(
+            text("SELECT nombre FROM sgetecba.turnos WHERE id = :id"),
+            {"id": int(turno_id)},
+        ).scalar()
+        filtros.append(f"Turno: {nombre or turno_id}")
+    if grupo_id is not None:
+        codigo = db.execute(
+            text("SELECT codigo FROM sgetecba.grupos WHERE id = :id"),
+            {"id": int(grupo_id)},
+        ).scalar()
+        filtros.append(f"Grupo: {codigo or grupo_id}")
+
+    if not estudiantes:
+        raise HTTPException(
+            status_code=404,
+            detail="No se encontraron estudiantes con los filtros seleccionados.",
+        )
+
+    pdf_bytes = generar_padron_estudiantes_pdf({
+        "periodos": periodos_labels,
+        "filtros": filtros,
+        "estudiantes": estudiantes,
+    })
+    filename = f"padron_estudiantes_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

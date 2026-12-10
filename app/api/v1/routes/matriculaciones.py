@@ -643,14 +643,16 @@ def _validar_cruces_horario(
     periodo_academico_id: int,
     carrera_id: int,
     asignatura_ids: list[int],
+    horario_ids: list[int] | None = None,
     turno_id: int | None = None,
     grupo_id: int | None = None,
 ) -> None:
-    """Valida que las asignaturas seleccionadas no tengan cruces de día/hora en horario_clases."""
-    if len(asignatura_ids) < 2:
+    """Valida que los horarios seleccionados no tengan cruces de día/hora en horario_clases."""
+    if not horario_ids or len(horario_ids) < 2:
         return
 
     filtros = [
+        "h.id = ANY(:horario_ids)",
         "oa.periodo_academico_id = :periodo_id",
         "oa.carrera_id = :carrera_id",
         "oa.asignatura_id = ANY(:asignatura_ids)",
@@ -658,6 +660,7 @@ def _validar_cruces_horario(
         "h.activo = TRUE",
     ]
     params: dict = {
+        "horario_ids": horario_ids,
         "periodo_id": periodo_academico_id,
         "carrera_id": carrera_id,
         "asignatura_ids": asignatura_ids,
@@ -771,6 +774,7 @@ def inscribir_matricula(
         periodo_academico_id=payload.periodo_academico_id,
         carrera_id=payload.carrera_id,
         asignatura_ids=asignatura_ids,
+        horario_ids=getattr(payload, "horario_ids", None),
         turno_id=getattr(payload, "turno_id", None),
         grupo_id=getattr(payload, "grupo_id", None),
     )
