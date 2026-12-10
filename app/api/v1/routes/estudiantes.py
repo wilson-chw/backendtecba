@@ -62,6 +62,32 @@ _UPLOADS_BASE = os.path.normpath(
 router = APIRouter()
 
 
+def _score_parts(row: dict, field: str, legacy_fields: tuple[str, ...]) -> float | None:
+    raw = row.get(f"{field}_json")
+    if raw:
+        try:
+            parts = json.loads(raw) if isinstance(raw, str) else raw
+            cantidad_ec = parts.get("cantidad_elementos_competencia")
+            if cantidad_ec not in (None, ""):
+                cantidad_ec = int(cantidad_ec)
+                if cantidad_ec > 0:
+                    notas_ec = [
+                        float(parts.get(f"ec_{index}") or 0)
+                        for index in range(1, cantidad_ec + 1)
+                    ]
+                    return sum(notas_ec) / cantidad_ec
+            values = [float(v) for v in parts.values() if v not in (None, "")]
+            if values:
+                return round(sum(values), 2)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            pass
+    legacy = [row.get(key) for key in legacy_fields]
+    if legacy and legacy[-1] is not None:
+        return float(legacy[-1])
+    present = [float(v) for v in legacy if v is not None]
+    return round(sum(present), 2) if present else None
+
+
 @router.get("/catalogos/generos", response_model=list[GeneroRead])
 def get_generos(
     db: Session = Depends(get_db),
@@ -1262,45 +1288,65 @@ def get_mis_calificaciones_parciales(
     user_id = current_user.get("user_id")
     est_id = _resolve_estudiante_id_for_user(db, user_id)
 
-    sql = text("""
-        SELECT
-            dn.oferta_asignatura_id,
-            a.nombre AS asignatura_nombre,
-            a.codigo AS asignatura_codigo,
-            COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
-            COALESCE(p.nombre, 'Actual') AS periodo_nombre,
-            dn.p1_parcial, dn.p1_practicas, dn.p1_proyecto, dn.p1_total,
-            dn.p2_parcial, dn.p2_practicas, dn.p2_proyecto, dn.p2_total,
-            dn.p3_parcial, dn.p3_practicas, dn.p3_proyecto, dn.p3_total,
-            dn.ef_parcial, dn.ef_practicas, dn.ef_proyecto, dn.ef_total,
-            dn.nota_final_total,
-            dn.segunda_instancia,
-            dn.nota_final,
-            dn.observacion
-        FROM sgetecba.desglose_notas dn
-        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = dn.oferta_asignatura_id AND oa.eliminado_en IS NULL
+    import json
+
+    # The table stores JSON components in current installations. Creating it here
+    # also keeps this endpoint usable before a teacher has saved the first grade.
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS sgetecba.desglose_notas (
+            id SERIAL PRIMARY KEY,
+            oferta_asignatura_id INTEGER NOT NULL,
+            estudiante_id INTEGER NOT NULL,
+            p1_json TEXT NOT NULL DEFAULT '{}', p2_json TEXT NOT NULL DEFAULT '{}',
+            p3_json TEXT NOT NULL DEFAULT '{}', ef_json TEXT NOT NULL DEFAULT '{}',
+            instancia TEXT NOT NULL DEFAULT '', nota_final NUMERIC(6,2) NOT NULL DEFAULT 0,
+            UNIQUE (oferta_asignatura_id, estudiante_id)
+        )
+    """))
+    # Start with every enrollment so subjects without grades still appear in the
+    # student's academic-period history.
+    rows = [dict(r) for r in db.execute(text("""
+        SELECT i.id AS inscripcion_id, i.oferta_asignatura_id, a.nombre AS asignatura_nombre,
+               a.codigo AS asignatura_codigo,
+               COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
+               COALESCE(p.nombre, 'Período sin nombre') AS periodo_nombre,
+               COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int)::text AS gestion,
+               dn.*, cf.valor AS calificacion_final,
+               COALESCE(ei.nombre, 'En curso') AS observacion
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id AND oa.eliminado_en IS NULL
         JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
         LEFT JOIN sgetecba.periodos_academicos p ON p.id = oa.periodo_academico_id
-        WHERE dn.estudiante_id = :estudiante_id
-        ORDER BY p.id DESC NULLS LAST, a.nombre ASC
-    """)
-    rows = [dict(r) for r in db.execute(sql, {"estudiante_id": est_id}).mappings().all()]
+        LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
+        LEFT JOIN sgetecba.desglose_notas dn ON dn.oferta_asignatura_id = oa.id AND dn.estudiante_id = i.estudiante_id
+        LEFT JOIN LATERAL (
+            SELECT valor FROM sgetecba.calificaciones
+            WHERE inscripcion_id = i.id AND activo = true AND eliminado_en IS NULL
+              AND UPPER(tipo_nota) IN ('FINAL', 'NOTA FINAL')
+            ORDER BY id DESC LIMIT 1
+        ) cf ON true
+        WHERE i.estudiante_id = :estudiante_id AND i.eliminado_en IS NULL
+        ORDER BY p.fecha_inicio DESC NULLS LAST, a.nombre
+    """), {"estudiante_id": est_id}).mappings().all()]
+
     items = []
     for r in rows:
         items.append({
+            "inscripcion_id": r["inscripcion_id"],
             "oferta_asignatura_id": r["oferta_asignatura_id"],
             "asignatura_nombre": r["asignatura_nombre"],
             "asignatura_codigo": r["asignatura_codigo"],
             "carrera_nombre": r["carrera_nombre"],
             "periodo_nombre": r["periodo_nombre"],
-            "p1_total": float(r["p1_total"]) if r.get("p1_total") is not None else None,
-            "p2_total": float(r["p2_total"]) if r.get("p2_total") is not None else None,
-            "p3_total": float(r["p3_total"]) if r.get("p3_total") is not None else None,
-            "ef_total": float(r["ef_total"]) if r.get("ef_total") is not None else None,
-            "nota_final_total": float(r["nota_final_total"]) if r.get("nota_final_total") is not None else None,
-            "segunda_instancia": float(r["segunda_instancia"]) if r.get("segunda_instancia") is not None else None,
-            "nota_final": float(r["nota_final"]) if r.get("nota_final") is not None else None,
+            "gestion": r.get("gestion"),
+            "p1_total": _score_parts(r, "p1", ("p1_parcial", "p1_practicas", "p1_proyecto", "p1_total")),
+            "p2_total": _score_parts(r, "p2", ("p2_parcial", "p2_practicas", "p2_proyecto", "p2_total")),
+            "p3_total": _score_parts(r, "p3", ("p3_parcial", "p3_practicas", "p3_proyecto", "p3_total")),
+            "ef_total": _score_parts(r, "ef", ("ef_parcial", "ef_practicas", "ef_proyecto", "ef_total")),
+            "nota_final_total": float(r["nota_final"]) if r.get("nota_final") is not None else (float(r["calificacion_final"]) if r.get("calificacion_final") is not None else None),
+            "segunda_instancia": float(r["instancia"]) if r.get("instancia") not in (None, "") else (float(r["segunda_instancia"]) if r.get("segunda_instancia") is not None else None),
+            "nota_final": float(r["nota_final"]) if r.get("nota_final") is not None else (float(r["calificacion_final"]) if r.get("calificacion_final") is not None else None),
             "observacion": r.get("observacion"),
         })
     return {"items": items}

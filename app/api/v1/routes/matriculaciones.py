@@ -1160,7 +1160,9 @@ def inscribir_matricula(
                           AND turno_id = :turno_id
                           AND eliminado_en IS NULL
                           AND activo = TRUE
-                        ORDER BY (CASE WHEN :grupo_id::int IS NOT NULL AND grupo_id = :grupo_id::int THEN 0 ELSE 1 END), id
+                        ORDER BY (CASE WHEN CAST(:grupo_id AS INTEGER) IS NOT NULL
+                                       AND grupo_id = CAST(:grupo_id AS INTEGER)
+                                      THEN 0 ELSE 1 END), id
                         LIMIT 1
                     """),
                     {
@@ -1183,7 +1185,9 @@ def inscribir_matricula(
                           AND oa.periodo_academico_id = :periodo_id
                           AND oa.eliminado_en IS NULL
                           AND oa.activo = TRUE
-                        ORDER BY (CASE WHEN :turno_id::int IS NOT NULL AND oa.turno_id = :turno_id::int THEN 0 ELSE 1 END),
+                        ORDER BY (CASE WHEN CAST(:turno_id AS INTEGER) IS NOT NULL
+                                       AND oa.turno_id = CAST(:turno_id AS INTEGER)
+                                      THEN 0 ELSE 1 END),
                                  oa.turno_id NULLS LAST, oa.id
                         LIMIT 1
                     """),
@@ -1964,8 +1968,8 @@ def _build_kardex_data(db: Session, matriculacion_id: int) -> dict | None:
                       AND oa.carrera_id = :cid
                       AND oa.periodo_academico_id = :pid
                       AND oa.eliminado_en IS NULL
-                    ORDER BY (CASE WHEN :turno::text IS NOT NULL AND t.nombre ILIKE :turno THEN 0 ELSE 1 END),
-                             (CASE WHEN :grupo::text IS NOT NULL AND g.nombre ILIKE :grupo THEN 0 ELSE 1 END),
+                    ORDER BY (CASE WHEN CAST(:turno AS TEXT) IS NOT NULL AND t.nombre ILIKE :turno THEN 0 ELSE 1 END),
+                             (CASE WHEN CAST(:grupo AS TEXT) IS NOT NULL AND g.nombre ILIKE :grupo THEN 0 ELSE 1 END),
                              h.dia_semana NULLS LAST, h.hora_inicio NULLS LAST
                     LIMIT 1
                 """),
