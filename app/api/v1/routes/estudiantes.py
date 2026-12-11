@@ -69,13 +69,20 @@ def _score_parts(row: dict, field: str, legacy_fields: tuple[str, ...]) -> float
             parts = json.loads(raw) if isinstance(raw, str) else raw
             cantidad_ec = parts.get("cantidad_elementos_competencia")
             if cantidad_ec not in (None, ""):
-                cantidad_ec = int(cantidad_ec)
-                if cantidad_ec > 0:
+                try:
+                    cantidad_ec = int(cantidad_ec)
+                except (ValueError, TypeError):
+                    return None
+                if not 1 <= cantidad_ec <= 6:
+                    return None
+                try:
                     notas_ec = [
                         float(parts.get(f"ec_{index}") or 0)
                         for index in range(1, cantidad_ec + 1)
                     ]
-                    return sum(notas_ec) / cantidad_ec
+                except (ValueError, TypeError):
+                    return None
+                return sum(notas_ec) / cantidad_ec
             values = [float(v) for v in parts.values() if v not in (None, "")]
             if values:
                 return round(sum(values), 2)
@@ -1299,7 +1306,7 @@ def get_mis_calificaciones_parciales(
             estudiante_id INTEGER NOT NULL,
             p1_json TEXT NOT NULL DEFAULT '{}', p2_json TEXT NOT NULL DEFAULT '{}',
             p3_json TEXT NOT NULL DEFAULT '{}', ef_json TEXT NOT NULL DEFAULT '{}',
-            instancia TEXT NOT NULL DEFAULT '', nota_final NUMERIC(6,2) NOT NULL DEFAULT 0,
+            instancia TEXT NOT NULL DEFAULT '', nota_final NUMERIC NOT NULL DEFAULT 0,
             UNIQUE (oferta_asignatura_id, estudiante_id)
         )
     """))

@@ -669,7 +669,7 @@ def _ensure_desglose_table(db: Session) -> None:
             p2_locked BOOLEAN NOT NULL DEFAULT FALSE,
             p3_locked BOOLEAN NOT NULL DEFAULT FALSE,
             ef_locked BOOLEAN NOT NULL DEFAULT FALSE,
-            nota_final NUMERIC(6,2) NOT NULL DEFAULT 0,
+            nota_final NUMERIC NOT NULL DEFAULT 0,
             actualizado_en TIMESTAMP NOT NULL DEFAULT NOW(),
             UNIQUE (oferta_asignatura_id, estudiante_id)
         )

@@ -653,7 +653,7 @@ class Calificacion(Base):
         BigInteger, ForeignKey("sgetecba.inscripciones.id", ondelete="RESTRICT"), nullable=False
     )
     tipo_nota: Mapped[str] = mapped_column(Text, nullable=False)
-    valor: Mapped[float] = mapped_column(nullable=False)
+    valor: Mapped[float] = mapped_column(Numeric, nullable=False)
     aprobado: Mapped[bool | None] = mapped_column(BOOLEAN)
     registrado_por: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("sgetecba.usuarios.id", ondelete="SET NULL")
