@@ -1,4 +1,5 @@
 from math import ceil
+import unicodedata
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import text
@@ -654,6 +655,13 @@ def admin_por_oferta(
     }
 
 
+def _normalizar_texto(value: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", (value or "").upper())
+        if unicodedata.category(ch) != "Mn"
+    )
+
+
 def _ensure_desglose_table(db: Session) -> None:
     db.execute(text("""
         CREATE TABLE IF NOT EXISTS sgetecba.desglose_notas (
@@ -669,10 +677,15 @@ def _ensure_desglose_table(db: Session) -> None:
             p2_locked BOOLEAN NOT NULL DEFAULT FALSE,
             p3_locked BOOLEAN NOT NULL DEFAULT FALSE,
             ef_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            ec_locked_json TEXT NOT NULL DEFAULT '{}',
             nota_final NUMERIC NOT NULL DEFAULT 0,
             actualizado_en TIMESTAMP NOT NULL DEFAULT NOW(),
             UNIQUE (oferta_asignatura_id, estudiante_id)
         )
+    """))
+    db.execute(text("""
+        ALTER TABLE sgetecba.desglose_notas
+        ADD COLUMN IF NOT EXISTS ec_locked_json TEXT NOT NULL DEFAULT '{}'
     """))
     db.commit()
 
@@ -688,7 +701,8 @@ def get_desglose_notas(
     rows = db.execute(
         text("""
             SELECT estudiante_id, p1_json, p2_json, p3_json, ef_json,
-                   instancia, p1_locked, p2_locked, p3_locked, ef_locked, nota_final
+                   instancia, p1_locked, p2_locked, p3_locked, ef_locked,
+                   ec_locked_json, nota_final
             FROM sgetecba.desglose_notas
             WHERE oferta_asignatura_id = :oid
         """),
@@ -713,6 +727,7 @@ def get_desglose_notas(
             "p2_locked": bool(r["p2_locked"]),
             "p3_locked": bool(r["p3_locked"]),
             "ef_locked": bool(r["ef_locked"]),
+            "ec_locked": _parse(r["ec_locked_json"]),
             "nota_final": float(r["nota_final"] or 0),
         }
         for r in rows
@@ -731,6 +746,23 @@ def save_desglose_notas(
     items = payload.get("items") or []
     uid = user.get("user_id")
 
+    carrera_nombre = db.execute(
+        text("""
+            SELECT c.nombre
+            FROM sgetecba.ofertas_asignaturas oa
+            LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+            WHERE oa.id = :oid
+        """),
+        {"oid": oferta_id},
+    ).scalar() or ""
+    carrera_norm = _normalizar_texto(carrera_nombre)
+    es_carrera_modular = (
+        "ENFERMERIA" in carrera_norm
+        or "RAYOS X" in carrera_norm
+        or "RADIOLOGIA" in carrera_norm
+    )
+    minimo_aprobacion = 61.0 if es_carrera_modular else 51.0
+
     for it in items:
         eid = int(it["estudiante_id"])
         nota_final = float(it.get("nota_final") or 0)
@@ -738,13 +770,13 @@ def save_desglose_notas(
             text("""
                 INSERT INTO sgetecba.desglose_notas (
                     oferta_asignatura_id, estudiante_id,
-                    p1_json, p2_json, p3_json, ef_json, instancia,
+                    p1_json, p2_json, p3_json, ef_json, ec_locked_json, instancia,
                     p1_locked, p2_locked, p3_locked, ef_locked,
                     nota_final, actualizado_en
                 )
                 VALUES (
                     :oid, :eid,
-                    :p1, :p2, :p3, :ef, :inst,
+                    :p1, :p2, :p3, :ef, :ecl, :inst,
                     :p1l, :p2l, :p3l, :efl,
                     :nf, NOW()
                 )
@@ -754,6 +786,7 @@ def save_desglose_notas(
                     p2_json = EXCLUDED.p2_json,
                     p3_json = EXCLUDED.p3_json,
                     ef_json = EXCLUDED.ef_json,
+                    ec_locked_json = EXCLUDED.ec_locked_json,
                     instancia = EXCLUDED.instancia,
                     p1_locked = EXCLUDED.p1_locked,
                     p2_locked = EXCLUDED.p2_locked,
@@ -769,6 +802,7 @@ def save_desglose_notas(
                 "p2": json.dumps(it.get("p2") or {}),
                 "p3": json.dumps(it.get("p3") or {}),
                 "ef": json.dumps(it.get("ef") or {}),
+                "ecl": json.dumps(it.get("ec_locked") or {}),
                 "inst": str(it.get("instancia") or ""),
                 "p1l": bool(it.get("p1_locked", False)),
                 "p2l": bool(it.get("p2_locked", False)),
@@ -790,7 +824,7 @@ def save_desglose_notas(
                 {"oid": oferta_id, "eid": eid},
             ).scalar()
             if insc_id:
-                aprobado = nota_final >= 51.0
+                aprobado = nota_final >= minimo_aprobacion
                 existing_cal = db.execute(
                     text("""
                         SELECT id FROM sgetecba.calificaciones

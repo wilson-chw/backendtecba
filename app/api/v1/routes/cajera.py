@@ -2,7 +2,7 @@ from datetime import datetime, date
 import json
 import uuid
 from typing import Any, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, status, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import text, bindparam
 from sqlalchemy.orm import Session
@@ -127,13 +127,15 @@ class PlanPagoCreate(BaseModel):
 
 class PagoPlanItemInput(BaseModel):
     item_id: int
-    monto: float = Field(gt=0)
+    monto: float = Field(ge=0)
 
 
 class PagoPlanItemsPayload(BaseModel):
     items: List[PagoPlanItemInput] = Field(min_length=1)
     metodo_pago: str
     observacion: Optional[str] = None
+    descuento_pct: float = Field(default=0, ge=0, le=100)
+    descuento_documento_url: Optional[str] = None
 
 
 class BecaAplicacionItem(BaseModel):
@@ -662,7 +664,7 @@ def get_estudiantes_inscriptos(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> List[EstudianteInscriptoRead]:
-    where_conditions = ["e.eliminado_en IS NULL", "i.eliminado_en IS NULL"]
+    where_conditions = ["e.eliminado_en IS NULL", "i.eliminado_en IS NULL", "i.matriculacion_id = mat_actual.id"]
     params: dict[str, Any] = {}
 
     if search and search.strip():
@@ -717,6 +719,15 @@ def get_estudiantes_inscriptos(
         FROM sgetecba.estudiantes e
         JOIN sgetecba.inscripciones i ON i.estudiante_id = e.id
         JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+        JOIN LATERAL (
+            SELECT m2.id
+            FROM sgetecba.matriculaciones m2
+            WHERE m2.estudiante_id = e.id
+              AND m2.carrera_id = oa.carrera_id
+              AND m2.eliminado_en IS NULL
+            ORDER BY m2.id DESC
+            LIMIT 1
+        ) mat_actual ON TRUE
         JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
         LEFT JOIN sgetecba.carreras ca ON ca.id = e.carrera_id
@@ -727,9 +738,17 @@ def get_estudiantes_inscriptos(
         LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
         LEFT JOIN LATERAL (
             SELECT p.id, p.estado, p.saldo, p.total_plan
-            FROM sgetecba.planes_pago_estudiante p
-            WHERE p.estudiante_id = e.id AND p.eliminado_en IS NULL
-            ORDER BY p.id DESC
+            FROM sgetecba.matriculaciones m_actual
+            LEFT JOIN sgetecba.planes_pago_estudiante p
+              ON p.estudiante_id = e.id
+             AND p.eliminado_en IS NULL
+             AND (
+                  p.matriculacion_id = m_actual.id
+                  OR (p.matriculacion_id IS NULL AND p.periodo_academico_id = m_actual.periodo_academico_id)
+             )
+            WHERE m_actual.estudiante_id = e.id
+              AND m_actual.eliminado_en IS NULL
+            ORDER BY m_actual.id DESC, p.id DESC NULLS LAST
             LIMIT 1
         ) ppe ON TRUE
         WHERE {where_sql}
@@ -1128,7 +1147,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
             SELECT
                 p.id, p.estudiante_id, p.matriculacion_id, p.periodo_academico_id,
                 p.carrera_id, p.total_plan, p.total_inicial, p.total_colegiatura,
-                p.anticipo_aplicado, p.total_pagado, p.total_beca, p.saldo, p.estado,
+                p.anticipo_aplicado, p.total_pagado, p.total_beca, p.total_descuento, p.saldo, p.estado,
                 p.observacion, p.fecha_generacion,
                 e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
                 e.phone AS telefono, e.correo::text AS correo,
@@ -1150,7 +1169,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
     items = db.execute(
         text("""
             SELECT id, tipo, nro_cuota, descripcion, observacion, fecha_vencimiento,
-                   monto, monto_pagado, monto_beca, beca_id, estado, orden
+                   monto, monto_pagado, monto_beca, monto_descuento, beca_id, estado, orden
             FROM sgetecba.plan_pago_items
             WHERE plan_id = :id
             ORDER BY orden, id
@@ -1158,7 +1177,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
         {"id": plan_id},
     ).mappings().all()
     data = dict(header)
-    for key in ("total_plan", "total_inicial", "total_colegiatura", "anticipo_aplicado", "total_pagado", "total_beca", "saldo"):
+    for key in ("total_plan", "total_inicial", "total_colegiatura", "anticipo_aplicado", "total_pagado", "total_beca", "total_descuento", "saldo"):
         data[key] = float(data[key] or 0)
     data["foto_perfil_url"] = _resolve_fotos(int(data["estudiante_id"]))[0]
     data["items"] = [
@@ -1167,6 +1186,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
             "monto": float(item["monto"] or 0),
             "monto_pagado": float(item["monto_pagado"] or 0),
             "monto_beca": float(item["monto_beca"] or 0),
+            "monto_descuento": float(item["monto_descuento"] or 0),
         }
         for item in items
     ]
@@ -1179,6 +1199,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
                    COALESCE(c.nombre, 'Sin carrera') AS carrera_nombre,
                    COALESCE(p.total_plan, 0) AS total_plan,
                    COALESCE(p.total_pagado, 0) AS total_pagado,
+                   COALESCE(p.total_descuento, 0) AS total_descuento,
                    COALESCE(p.saldo, 0) AS saldo,
                    COALESCE(p.estado, 'PENDIENTE') AS estado
             FROM sgetecba.planes_pago_estudiante p
@@ -1200,10 +1221,39 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
             "carrera_nombre": op["carrera_nombre"],
             "total_plan": float(op["total_plan"] or 0),
             "total_pagado": float(op["total_pagado"] or 0),
+            "total_descuento": float(op["total_descuento"] or 0),
             "saldo": float(op["saldo"] or 0),
             "estado": op["estado"],
         }
         for op in otros_planes
+    ]
+    descuentos = db.execute(
+        text("""
+            SELECT d.id, d.grupo_comprobante, d.tipo, d.porcentaje, d.subtotal,
+                   d.monto_descuento, d.total_pagado, d.motivo, d.documento_url,
+                   d.creado_en, COALESCE(u.nombre_completo, 'Caja TECBA') AS aplicado_por_nombre
+            FROM sgetecba.descuentos_plan d
+            LEFT JOIN sgetecba.usuarios u ON u.id = d.aplicado_por_id
+            WHERE d.plan_id = :id
+            ORDER BY d.creado_en DESC, d.id DESC
+        """),
+        {"id": plan_id},
+    ).mappings().all()
+    data["descuentos"] = [
+        {
+            "id": int(d["id"]),
+            "grupo_comprobante": d["grupo_comprobante"],
+            "tipo": d["tipo"],
+            "porcentaje": float(d["porcentaje"] or 0),
+            "subtotal": float(d["subtotal"] or 0),
+            "monto_descuento": float(d["monto_descuento"] or 0),
+            "total_pagado": float(d["total_pagado"] or 0),
+            "motivo": d["motivo"],
+            "documento_url": d["documento_url"],
+            "creado_en": d["creado_en"].isoformat() if d["creado_en"] else None,
+            "aplicado_por_nombre": d["aplicado_por_nombre"],
+        }
+        for d in descuentos
     ]
     return data
 
@@ -1230,6 +1280,7 @@ def _pagos_pdf(rows: list, incluir_grupo: bool = True) -> list[dict]:
             "tipo": row.get("concepto") or "PAGO",
             "descripcion": row.get("descripcion") or "Pago",
             "monto": float(row.get("monto") or 0),
+            "descuento_aplicado": float(row.get("descuento_aplicado") or 0),
             "metodo_pago": row.get("metodo_pago") or "-",
             "numero_recibo": row.get("numero_recibo") or "-",
             "registrado_por": row.get("registrado_por_nombre") or "-",
@@ -1265,6 +1316,8 @@ def _datos_pdf_plan(plan: dict, rows: list, generado_por: str | None = None) -> 
             "id": plan.get("id"),
             "total_plan": float(plan.get("total_plan") or 0),
             "total_pagado": float(plan.get("total_pagado") or 0),
+            "total_beca": float(plan.get("total_beca") or 0),
+            "total_descuento": float(plan.get("total_descuento") or 0),
             "saldo": float(plan.get("saldo") or 0),
             "estado": plan.get("estado") or "PENDIENTE",
             "anticipo_aplicado": float(plan.get("anticipo_aplicado") or 0),
@@ -1280,7 +1333,7 @@ def _datos_pdf_plan(plan: dict, rows: list, generado_por: str | None = None) -> 
 _PAGOS_PLAN_SELECT = """
     SELECT
         p.id, p.fecha_pago, p.creado_en, p.concepto, p.descripcion, p.monto,
-        p.metodo_pago, p.numero_recibo, p.observacion, p.grupo_comprobante,
+        p.descuento_aplicado, p.metodo_pago, p.numero_recibo, p.observacion, p.grupo_comprobante,
         i.plan_id, u.nombre_completo AS registrado_por_nombre
     FROM sgetecba.pagos_estudiante p
     JOIN sgetecba.plan_pago_items i ON i.id = p.plan_item_id
@@ -1415,7 +1468,7 @@ def aplicar_beca_plan(
 
     items = db.execute(
         text("""
-            SELECT id, descripcion, monto, monto_pagado, monto_beca, estado
+            SELECT id, descripcion, monto, monto_pagado, monto_beca, monto_descuento, estado
             FROM sgetecba.plan_pago_items
             WHERE plan_id = :pid
             ORDER BY orden, id
@@ -1438,15 +1491,16 @@ def aplicar_beca_plan(
         nuevo_beca = float(montos[item_id])
         monto = float(item["monto"] or 0)
         pagado = float(item["monto_pagado"] or 0)
+        descuento = float(item["monto_descuento"] or 0)
         beca_actual = float(item["monto_beca"] or 0)
         if pagado > 0:
             hay_pagos = True
         if abs(nuevo_beca - beca_actual) > 0.005:
             hay_cambios = True
-        if nuevo_beca > monto + 0.005:
+        if nuevo_beca > monto - descuento - pagado + 0.005:
             raise HTTPException(
                 status_code=400,
-                detail=f"La beca de '{item['descripcion']}' no puede superar el monto (Bs {monto:.2f}).",
+                detail=f"La beca de '{item['descripcion']}' no puede superar el saldo disponible (Bs {max(0.0, monto - descuento - pagado):.2f}).",
             )
         if pagado > 0 and abs(nuevo_beca - beca_actual) > 0.005:
             raise HTTPException(
@@ -1477,9 +1531,9 @@ def aplicar_beca_plan(
                 SET monto_beca = :beca,
                     beca_id = :beca_id,
                     estado = CASE
-                        WHEN :beca >= monto - 0.005 THEN 'CUBIERTO_BECA'
-                        WHEN monto_pagado >= monto - :beca - 0.005 THEN 'PAGADO'
-                        WHEN monto_pagado > 0 OR :beca > 0 THEN 'PARCIAL'
+                        WHEN :beca >= monto - monto_descuento - 0.005 THEN 'CUBIERTO_BECA'
+                        WHEN monto_pagado + :beca + monto_descuento >= monto - 0.005 THEN 'PAGADO'
+                        WHEN monto_pagado > 0 OR :beca > 0 OR monto_descuento > 0 THEN 'PARCIAL'
                         ELSE 'PENDIENTE'
                     END,
                     actualizado_en = now()
@@ -1496,12 +1550,17 @@ def aplicar_beca_plan(
         text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
         {"id": plan_id},
     ).scalar() or 0
+    total_descuento = db.execute(
+        text("SELECT COALESCE(SUM(monto_descuento), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
     total_beca = float(total_beca)
     total_pagado = float(total_pagado)
-    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado)
+    total_descuento = float(total_descuento)
+    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado - total_descuento)
     if saldo <= 0.005:
-        estado = "PAGADO" if total_pagado > 0 else "CUBIERTO_BECA"
-    elif total_pagado > 0 or total_beca > 0:
+        estado = "PAGADO" if (total_pagado > 0 or total_descuento > 0) else "CUBIERTO_BECA"
+    elif total_pagado > 0 or total_beca > 0 or total_descuento > 0:
         estado = "PARCIAL"
     else:
         estado = "PENDIENTE"
@@ -1509,11 +1568,18 @@ def aplicar_beca_plan(
     db.execute(
         text("""
             UPDATE sgetecba.planes_pago_estudiante
-            SET total_beca = :beca, total_pagado = :pagado, saldo = :saldo, estado = :estado,
-                actualizado_en = now()
+            SET total_beca = :beca, total_pagado = :pagado, total_descuento = :descuento,
+                saldo = :saldo, estado = :estado, actualizado_en = now()
             WHERE id = :id
         """),
-        {"beca": total_beca, "pagado": total_pagado, "saldo": saldo, "estado": estado, "id": plan_id},
+        {
+            "beca": total_beca,
+            "pagado": total_pagado,
+            "descuento": total_descuento,
+            "saldo": saldo,
+            "estado": estado,
+            "id": plan_id,
+        },
     )
 
     if payload.documento_url:
@@ -1805,7 +1871,7 @@ def listar_planes_pago(
         text(f"""
             SELECT
                 p.id, p.estudiante_id, p.matriculacion_id, p.total_plan,
-                p.total_pagado, p.total_beca, p.saldo, p.estado, p.fecha_generacion,
+                p.total_pagado, p.total_beca, p.total_descuento, p.saldo, p.estado, p.fecha_generacion,
                 e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
                 e.activo AS estudiante_activo,
                 COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
@@ -1831,6 +1897,7 @@ def listar_planes_pago(
             "total_plan": float(r["total_plan"] or 0),
             "total_pagado": float(r["total_pagado"] or 0),
             "total_beca": float(r["total_beca"] or 0),
+            "total_descuento": float(r["total_descuento"] or 0),
             "saldo": float(r["saldo"] or 0),
         }
         for r in rows
@@ -1885,11 +1952,18 @@ def pagar_items_plan(
     # Validar jornada de caja para cajeros
     _require_turno_si_es_cajero(db, current_user)
 
+    pct = float(payload.descuento_pct or 0)
+    if pct < 0 or pct > 100:
+        raise HTTPException(status_code=400, detail="El porcentaje de descuento debe estar entre 0 y 100.")
+    observacion = (payload.observacion or "").strip()
+    if pct > 0 and not observacion:
+        raise HTTPException(status_code=400, detail="Ingresá el motivo u observación del descuento.")
+
     montos = {int(p.item_id): float(p.monto) for p in payload.items}
     item_ids = list(montos.keys())
     items = db.execute(
         text("""
-            SELECT id, tipo, descripcion, monto, monto_pagado, monto_beca
+            SELECT id, tipo, descripcion, monto, monto_pagado, monto_beca, monto_descuento
             FROM sgetecba.plan_pago_items
             WHERE plan_id = :pid AND id = ANY(:ids)
             ORDER BY orden, id
@@ -1899,102 +1973,230 @@ def pagar_items_plan(
     if len(items) != len(item_ids):
         raise HTTPException(status_code=400, detail="Uno o más ítems no pertenecen al plan.")
 
-    grupo = f"REC-{date.today():%Y%m%d}-{plan_id:06d}-{uuid.uuid4().hex[:4].upper()}"
-    pagos = []
-    turno_caja_id = _obtener_turno_caja_activo(db, current_user["user_id"])
-    for index, item in enumerate(items, start=1):
+    pendientes: dict[int, float] = {}
+    for item in items:
         restante = (
             float(item["monto"] or 0)
             - float(item["monto_beca"] or 0)
             - float(item["monto_pagado"] or 0)
+            - float(item["monto_descuento"] or 0)
         )
-        monto_pagar = float(montos[int(item["id"])])
+        if restante > 0.005:
+            pendientes[int(item["id"])] = round(restante, 2)
+
+    if pct > 0:
+        # El descuento por pago total aplica a todas las cuotas pendientes del plan.
+        pendientes_plan = db.execute(
+            text("""
+                SELECT id
+                FROM sgetecba.plan_pago_items
+                WHERE plan_id = :pid
+                  AND (monto - COALESCE(monto_beca, 0) - COALESCE(monto_pagado, 0) - COALESCE(monto_descuento, 0)) > 0.005
+            """),
+            {"pid": plan_id},
+        ).scalars().all()
+        if set(int(i) for i in pendientes_plan) != set(item_ids):
+            raise HTTPException(
+                status_code=400,
+                detail="El descuento por pago total solo se puede aplicar seleccionando todas las cuotas pendientes del plan.",
+            )
+        subtotal = round(sum(pendientes.values()), 2)
+        monto_descuento_total = round(subtotal * pct / 100.0, 2)
+        if monto_descuento_total > subtotal + 0.005:
+            raise HTTPException(status_code=400, detail="El descuento no puede superar el total pendiente.")
+        shares: dict[int, float] = {}
+        acumulado = 0.0
+        ids_pendientes = sorted(pendientes.keys())
+        for idx, iid in enumerate(ids_pendientes):
+            if idx == len(ids_pendientes) - 1:
+                share = round(monto_descuento_total - acumulado, 2)
+            else:
+                share = round(pendientes[iid] / subtotal * monto_descuento_total, 2) if subtotal > 0 else 0.0
+            share = max(0.0, min(share, pendientes[iid]))
+            shares[iid] = share
+            acumulado += share
+        diferencia = round(monto_descuento_total - sum(shares.values()), 2)
+        if abs(diferencia) >= 0.005:
+            for iid in reversed(ids_pendientes):
+                disponible = round(pendientes[iid] - shares[iid], 2)
+                if diferencia > 0 and disponible > 0:
+                    ajuste = min(diferencia, disponible)
+                    shares[iid] = round(shares[iid] + ajuste, 2)
+                    diferencia = round(diferencia - ajuste, 2)
+                elif diferencia < 0 and shares[iid] > 0:
+                    ajuste = min(-diferencia, shares[iid])
+                    shares[iid] = round(shares[iid] - ajuste, 2)
+                    diferencia = round(diferencia + ajuste, 2)
+                if abs(diferencia) < 0.005:
+                    break
+        for iid in ids_pendientes:
+            montos[iid] = round(max(0.0, pendientes[iid] - shares[iid]), 2)
+    else:
+        monto_descuento_total = 0.0
+        subtotal = round(sum(pendientes.values()), 2)
+        shares = {iid: 0.0 for iid in item_ids}
+        for iid in item_ids:
+            if montos[iid] <= 0:
+                raise HTTPException(status_code=400, detail="El monto a pagar debe ser mayor a 0 para cada cuota seleccionada.")
+
+    grupo = f"REC-{date.today():%Y%m%d}-{plan_id:06d}-{uuid.uuid4().hex[:4].upper()}"
+    pagos = []
+    descuento_detalle = []
+    turno_caja_id = _obtener_turno_caja_activo(db, current_user["user_id"])
+    for index, item in enumerate(items, start=1):
+        iid = int(item["id"])
+        restante = (
+            float(item["monto"] or 0)
+            - float(item["monto_beca"] or 0)
+            - float(item["monto_pagado"] or 0)
+            - float(item["monto_descuento"] or 0)
+        )
+        monto_pagar = float(montos[iid])
+        descuento_item = float(shares.get(iid, 0.0))
         if restante <= 0:
             raise HTTPException(status_code=400, detail=f"El concepto '{item['descripcion']}' ya está cubierto o pagado.")
-        if monto_pagar > restante + 0.005:
+        if descuento_item < -0.005 or descuento_item > restante + 0.005:
+            raise HTTPException(status_code=400, detail=f"El descuento de '{item['descripcion']}' no puede superar su saldo pendiente.")
+        if monto_pagar < -0.005 or monto_pagar + descuento_item > restante + 0.005:
             raise HTTPException(
                 status_code=400,
                 detail=f"El monto para '{item['descripcion']}' supera el saldo pendiente (Bs {restante:.2f}).",
             )
-        pago_id = db.execute(text("SELECT nextval('sgetecba.pagos_estudiante_id_seq')")).scalar_one()
-        numero = f"{grupo}-{index}"
-        db.execute(
-            text("""
-                INSERT INTO sgetecba.pagos_estudiante
-                    (id, estudiante_id, matriculacion_id, plan_item_id, turno_caja_id, grupo_comprobante,
-                     concepto, descripcion, monto, metodo_pago, numero_recibo,
-                     fecha_pago, estado, observacion, total_plan, registrado_por_id)
-                VALUES
-                    (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :turno_caja_id, :grupo,
-                     :concepto, :descripcion, :monto, :metodo, :numero,
-                     :fecha, 'REGISTRADO', :observacion, :total_plan, :registrado_por)
-            """),
-            {
-                "id": pago_id,
-                "estudiante_id": plan["estudiante_id"],
-                "matriculacion_id": plan["matriculacion_id"],
-                "plan_item_id": item["id"],
-                "turno_caja_id": turno_caja_id,
-                "grupo": grupo,
+        if monto_pagar > 0:
+            pago_id = db.execute(text("SELECT nextval('sgetecba.pagos_estudiante_id_seq')")).scalar_one()
+            numero = f"{grupo}-{index}"
+            db.execute(
+                text("""
+                    INSERT INTO sgetecba.pagos_estudiante
+                        (id, estudiante_id, matriculacion_id, plan_item_id, turno_caja_id, grupo_comprobante,
+                         concepto, descripcion, monto, descuento_aplicado, metodo_pago, numero_recibo,
+                         fecha_pago, estado, observacion, total_plan, registrado_por_id)
+                    VALUES
+                        (:id, :estudiante_id, :matriculacion_id, :plan_item_id, :turno_caja_id, :grupo,
+                         :concepto, :descripcion, :monto, :descuento, :metodo, :numero,
+                         :fecha, 'REGISTRADO', :observacion, :total_plan, :registrado_por)
+                """),
+                {
+                    "id": pago_id,
+                    "estudiante_id": plan["estudiante_id"],
+                    "matriculacion_id": plan["matriculacion_id"],
+                    "plan_item_id": iid,
+                    "turno_caja_id": turno_caja_id,
+                    "grupo": grupo,
+                    "concepto": item["tipo"],
+                    "descripcion": item["descripcion"],
+                    "monto": monto_pagar,
+                    "descuento": descuento_item,
+                    "metodo": payload.metodo_pago.strip().upper(),
+                    "numero": numero,
+                    "fecha": date.today(),
+                    "observacion": observacion or payload.observacion,
+                    "total_plan": plan["total_plan"],
+                    "registrado_por": current_user["user_id"],
+                },
+            )
+            pagos.append({
+                "item_id": iid,
                 "concepto": item["tipo"],
                 "descripcion": item["descripcion"],
                 "monto": monto_pagar,
-                "metodo": payload.metodo_pago.strip().upper(),
-                "numero": numero,
-                "fecha": date.today(),
-                "observacion": payload.observacion,
-                "total_plan": plan["total_plan"],
-                "registrado_por": current_user["user_id"],
-            },
-        )
+                "descuento_aplicado": descuento_item,
+                "numero_recibo": numero,
+            })
         db.execute(
             text("""
                 UPDATE sgetecba.plan_pago_items
                 SET monto_pagado = monto_pagado + :monto,
+                    monto_descuento = monto_descuento + :descuento,
                     estado = CASE
                         WHEN monto_beca >= monto - 0.005 THEN 'CUBIERTO_BECA'
-                        WHEN monto_pagado + :monto >= monto - monto_beca - 0.005 THEN 'PAGADO'
-                        WHEN monto_beca > 0 OR monto_pagado + :monto > 0 THEN 'PARCIAL'
+                        WHEN monto_pagado + :monto + monto_beca + monto_descuento + :descuento >= monto - 0.005 THEN 'PAGADO'
+                        WHEN monto_pagado + :monto + monto_beca + monto_descuento + :descuento > 0 THEN 'PARCIAL'
                         ELSE 'PENDIENTE'
                     END,
                     actualizado_en = now()
                 WHERE id = :id
             """),
-            {"monto": monto_pagar, "id": item["id"]},
+            {"monto": monto_pagar, "descuento": descuento_item, "id": iid},
         )
-        pagos.append({
-            "item_id": item["id"],
-            "concepto": item["tipo"],
-            "descripcion": item["descripcion"],
-            "monto": monto_pagar,
-            "numero_recibo": numero,
-        })
+        if descuento_item > 0:
+            descuento_detalle.append({
+                "item_id": iid,
+                "descripcion": item["descripcion"],
+                "monto_pendiente": restante,
+                "descuento": descuento_item,
+                "monto_pagado": monto_pagar,
+            })
 
-    total_pagado = db.execute(
-        text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
-        {"id": plan_id},
-    ).scalar() or 0
-    total_pagado = float(total_pagado)
-    total_beca = db.execute(
-        text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
-        {"id": plan_id},
-    ).scalar() or 0
-    total_beca = float(total_beca)
-    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado)
+    descuento_id = None
+    if pct > 0 and monto_descuento_total > 0:
+        descuento_id = db.execute(
+            text("""
+                INSERT INTO sgetecba.descuentos_plan
+                    (plan_id, grupo_comprobante, tipo, porcentaje, subtotal, monto_descuento,
+                     total_pagado, motivo, documento_url, detalle, aplicado_por_id)
+                VALUES
+                    (:plan_id, :grupo, 'PCT', :pct, :subtotal, :descuento,
+                     :pagado, :motivo, :documento_url, CAST(:detalle AS jsonb), :uid)
+                RETURNING id
+            """),
+            {
+                "plan_id": plan_id,
+                "grupo": grupo,
+                "pct": pct,
+                "subtotal": subtotal,
+                "descuento": monto_descuento_total,
+                "pagado": round(sum(p["monto"] for p in pagos), 2),
+                "motivo": observacion or None,
+                "documento_url": payload.descuento_documento_url,
+                "detalle": json.dumps(descuento_detalle),
+                "uid": current_user["user_id"],
+            },
+        ).scalar_one()
+
+    total_pagado = float(
+        db.execute(
+            text("SELECT COALESCE(SUM(monto_pagado), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+            {"id": plan_id},
+        ).scalar() or 0
+    )
+    total_beca = float(
+        db.execute(
+            text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+            {"id": plan_id},
+        ).scalar() or 0
+    )
+    total_descuento = float(
+        db.execute(
+            text("SELECT COALESCE(SUM(monto_descuento), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+            {"id": plan_id},
+        ).scalar() or 0
+    )
+    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado - total_descuento)
     if saldo <= 0.005:
-        estado = "PAGADO" if total_pagado > 0 else "CUBIERTO_BECA"
-    elif total_pagado > 0 or total_beca > 0:
+        if total_pagado <= 0.005 and total_descuento <= 0.005 and total_beca > 0:
+            estado = "CUBIERTO_BECA"
+        else:
+            estado = "PAGADO"
+    elif total_pagado > 0 or total_beca > 0 or total_descuento > 0:
         estado = "PARCIAL"
     else:
         estado = "PENDIENTE"
     db.execute(
         text("""
             UPDATE sgetecba.planes_pago_estudiante
-            SET total_pagado = :pagado, total_beca = :beca, saldo = :saldo, estado = :estado,
-                actualizado_en = now()
+            SET total_pagado = :pagado, total_beca = :beca, total_descuento = :descuento,
+                saldo = :saldo, estado = :estado, actualizado_en = now()
             WHERE id = :id
         """),
-        {"pagado": total_pagado, "beca": total_beca, "saldo": saldo, "estado": estado, "id": plan_id},
+        {
+            "pagado": total_pagado,
+            "beca": total_beca,
+            "descuento": total_descuento,
+            "saldo": saldo,
+            "estado": estado,
+            "id": plan_id,
+        },
     )
     if plan["matriculacion_id"]:
         estado_pago_id = db.execute(
@@ -2017,14 +2219,65 @@ def pagar_items_plan(
         "pagos": pagos,
         "total_pagado": total_pagado,
         "total_beca": total_beca,
+        "total_descuento": total_descuento,
         "saldo": saldo,
         "estado": estado,
         "metodo_pago": payload.metodo_pago.strip().upper(),
         "fecha_pago": date.today().isoformat(),
         "registrado_por": _nombre_usuario(db, current_user.get("user_id")),
         "observacion": payload.observacion,
+        "descuento_id": descuento_id,
+        "descuento_pct": pct,
+        "descuento_monto": monto_descuento_total,
+        "descuento_motivo": observacion if pct > 0 else None,
+        "descuento_documento_url": payload.descuento_documento_url,
         "plan": _plan_detail(db, plan_id),
     }
+
+
+@router.post("/planes/{plan_id}/descuento/documento")
+def subir_documento_descuento_plan(
+    plan_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> dict:
+    """Adjunta la carta o autorización del descuento (opcional)."""
+    plan = db.execute(
+        text("SELECT id FROM sgetecba.planes_pago_estudiante WHERE id = :id AND eliminado_en IS NULL"),
+        {"id": plan_id},
+    ).first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
+
+    from pathlib import Path
+
+    content_type = (file.content_type or "").lower()
+    if "jpeg" in content_type or "jpg" in content_type:
+        ext = ".jpg"
+    elif "png" in content_type:
+        ext = ".png"
+    elif "webp" in content_type:
+        ext = ".webp"
+    elif "pdf" in content_type:
+        ext = ".pdf"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="La autorización debe ser una imagen (JPG, PNG, WEBP) o un PDF.",
+        )
+
+    content = file.file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="El archivo de autorización está vacío.")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="La autorización no puede superar los 10 MB.")
+
+    upload_dir = Path("uploads") / "descuentos" / str(plan_id)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    file_name = f"autorizacion_{datetime.now():%Y%m%d%H%M%S%f}{ext}"
+    (upload_dir / file_name).write_bytes(content)
+    return {"url": f"/uploads/descuentos/{plan_id}/{file_name}"}
 
 
 # ---------------------------------------------------------------------------
@@ -2152,21 +2405,26 @@ def agregar_cargo_a_plan(
         text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
         {"pid": plan_id}
     ).scalar() or 0)
+    tot_descuento = float(db.execute(
+        text("SELECT COALESCE(SUM(monto_descuento), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+        {"pid": plan_id}
+    ).scalar() or 0)
 
-    saldo = max(0.0, tot_plan - tot_beca - tot_pagado)
-    estado_plan = "PAGADO" if saldo <= 0.005 else ("PARCIAL" if tot_pagado > 0 or tot_beca > 0 else "PENDIENTE")
+    saldo = max(0.0, tot_plan - tot_beca - tot_pagado - tot_descuento)
+    estado_plan = "PAGADO" if saldo <= 0.005 else ("PARCIAL" if tot_pagado > 0 or tot_beca > 0 or tot_descuento > 0 else "PENDIENTE")
 
     db.execute(
         text("""
             UPDATE sgetecba.planes_pago_estudiante
             SET total_plan = :tot_plan, total_pagado = :tot_pagado, total_beca = :tot_beca,
-                saldo = :saldo, estado = :estado, actualizado_en = now()
+                total_descuento = :tot_descuento, saldo = :saldo, estado = :estado, actualizado_en = now()
             WHERE id = :pid
         """),
         {
             "tot_plan": tot_plan,
             "tot_pagado": tot_pagado,
             "tot_beca": tot_beca,
+            "tot_descuento": tot_descuento,
             "saldo": saldo,
             "estado": estado_plan,
             "pid": plan_id
@@ -2224,16 +2482,23 @@ def agregar_cargo_a_plan(
         )
 
         tot_pagado += monto_pagar
-        saldo = max(0.0, tot_plan - tot_beca - tot_pagado)
+        saldo = max(0.0, tot_plan - tot_beca - tot_pagado - tot_descuento)
         estado_plan = "PAGADO" if saldo <= 0.005 else "PARCIAL"
 
         db.execute(
             text("""
                 UPDATE sgetecba.planes_pago_estudiante
-                SET total_pagado = :tot_pagado, saldo = :saldo, estado = :estado, actualizado_en = now()
+                SET total_pagado = :tot_pagado, total_descuento = :tot_descuento,
+                    saldo = :saldo, estado = :estado, actualizado_en = now()
                 WHERE id = :pid
             """),
-            {"tot_pagado": tot_pagado, "saldo": saldo, "estado": estado_plan, "pid": plan_id}
+            {
+                "tot_pagado": tot_pagado,
+                "tot_descuento": tot_descuento,
+                "saldo": saldo,
+                "estado": estado_plan,
+                "pid": plan_id,
+            }
         )
 
         resultado_pago = {
@@ -2360,7 +2625,7 @@ def eliminar_pagos_anticipos_estudiante(
     # 2. Reset any plans of this student to clean state
     planes = db.execute(
         text("""
-            SELECT id, total_plan FROM sgetecba.planes_pago_estudiante
+            SELECT id, total_plan, total_beca, total_descuento FROM sgetecba.planes_pago_estudiante
             WHERE estudiante_id = :eid AND eliminado_en IS NULL
         """),
         {"eid": estudiante_id},
@@ -2370,18 +2635,33 @@ def eliminar_pagos_anticipos_estudiante(
         db.execute(
             text("""
                 UPDATE sgetecba.plan_pago_items
-                SET monto_pagado = 0, estado = 'PENDIENTE', actualizado_en = now()
+                SET monto_pagado = 0,
+                    estado = CASE
+                        WHEN monto_beca >= monto - monto_descuento - 0.005 THEN 'CUBIERTO_BECA'
+                        WHEN monto_descuento >= monto - 0.005 THEN 'PAGADO'
+                        WHEN monto_beca > 0 OR monto_descuento > 0 THEN 'PARCIAL'
+                        ELSE 'PENDIENTE'
+                    END,
+                    actualizado_en = now()
                 WHERE plan_id = :pid
             """),
             {"pid": p["id"]},
         )
+        saldo_plan = max(0.0, float(p["total_plan"] or 0) - float(p["total_beca"] or 0) - float(p["total_descuento"] or 0))
+        if saldo_plan <= 0.005:
+            estado_plan = "PAGADO" if float(p["total_descuento"] or 0) > 0 else "CUBIERTO_BECA"
+        elif float(p["total_beca"] or 0) > 0 or float(p["total_descuento"] or 0) > 0:
+            estado_plan = "PARCIAL"
+        else:
+            estado_plan = "PENDIENTE"
         db.execute(
             text("""
                 UPDATE sgetecba.planes_pago_estudiante
-                SET anticipo_aplicado = 0, total_pagado = 0, saldo = total_plan, estado = 'PENDIENTE', actualizado_en = now()
+                SET anticipo_aplicado = 0, total_pagado = 0, saldo = :saldo, estado = :estado,
+                    actualizado_en = now()
                 WHERE id = :pid
             """),
-            {"pid": p["id"]},
+            {"saldo": saldo_plan, "estado": estado_plan, "pid": p["id"]},
         )
 
     # 3. Reset matriculacion estado_pago if applicable
@@ -2446,11 +2726,16 @@ def eliminar_anticipo_plan(
         text("SELECT COALESCE(SUM(monto_beca), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
         {"id": plan_id},
     ).scalar() or 0
+    total_descuento = db.execute(
+        text("SELECT COALESCE(SUM(monto_descuento), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :id"),
+        {"id": plan_id},
+    ).scalar() or 0
     total_beca = float(total_beca)
-    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado)
+    total_descuento = float(total_descuento)
+    saldo = max(0.0, float(plan["total_plan"] or 0) - total_beca - total_pagado - total_descuento)
     if saldo <= 0.005:
-        estado = "PAGADO" if total_pagado > 0 else "CUBIERTO_BECA"
-    elif total_pagado > 0 or total_beca > 0:
+        estado = "PAGADO" if (total_pagado > 0 or total_descuento > 0) else "CUBIERTO_BECA"
+    elif total_pagado > 0 or total_beca > 0 or total_descuento > 0:
         estado = "PARCIAL"
     else:
         estado = "PENDIENTE"
@@ -2461,12 +2746,20 @@ def eliminar_anticipo_plan(
             SET anticipo_aplicado = 0,
                 total_pagado = :pagado,
                 total_beca = :beca,
+                total_descuento = :descuento,
                 saldo = :saldo,
                 estado = :estado,
                 actualizado_en = now()
             WHERE id = :id
         """),
-        {"pagado": total_pagado, "beca": total_beca, "saldo": saldo, "estado": estado, "id": plan_id},
+        {
+            "pagado": total_pagado,
+            "beca": total_beca,
+            "descuento": total_descuento,
+            "saldo": saldo,
+            "estado": estado,
+            "id": plan_id,
+        },
     )
     db.commit()
     return {
@@ -2501,18 +2794,19 @@ def eliminar_pago_individual(
 
     if pago["plan_item_id"]:
         item = db.execute(
-            text("SELECT id, plan_id, monto, monto_pagado, monto_beca FROM sgetecba.plan_pago_items WHERE id = :id"),
+            text("SELECT id, plan_id, monto, monto_pagado, monto_beca, monto_descuento FROM sgetecba.plan_pago_items WHERE id = :id"),
             {"id": pago["plan_item_id"]},
         ).mappings().first()
         if item:
             nuevo_pagado = max(0.0, float(item["monto_pagado"] or 0) - float(pago["monto"]))
             monto_item = float(item["monto"] or 0)
             monto_beca = float(item["monto_beca"] or 0)
-            if monto_beca >= monto_item - 0.005:
+            monto_descuento = float(item["monto_descuento"] or 0)
+            if monto_beca >= monto_item - monto_descuento - 0.005:
                 nuevo_estado = "CUBIERTO_BECA"
-            elif nuevo_pagado >= monto_item - monto_beca - 0.005:
+            elif nuevo_pagado + monto_beca + monto_descuento >= monto_item - 0.005:
                 nuevo_estado = "PAGADO"
-            elif nuevo_pagado > 0 or monto_beca > 0:
+            elif nuevo_pagado > 0 or monto_beca > 0 or monto_descuento > 0:
                 nuevo_estado = "PARCIAL"
             else:
                 nuevo_estado = "PENDIENTE"
@@ -2535,27 +2829,39 @@ def eliminar_pago_individual(
                 {"pid": plan_id},
             ).scalar() or 0
             tot_beca = float(tot_beca)
+            tot_descuento = db.execute(
+                text("SELECT COALESCE(SUM(monto_descuento), 0) FROM sgetecba.plan_pago_items WHERE plan_id = :pid"),
+                {"pid": plan_id},
+            ).scalar() or 0
+            tot_descuento = float(tot_descuento)
             plan_row = db.execute(
                 text("SELECT total_plan FROM sgetecba.planes_pago_estudiante WHERE id = :pid"),
                 {"pid": plan_id},
             ).mappings().first()
             if plan_row:
                 tot_plan = float(plan_row["total_plan"] or 0)
-                saldo = max(0.0, tot_plan - tot_beca - tot_pagado)
+                saldo = max(0.0, tot_plan - tot_beca - tot_pagado - tot_descuento)
                 if saldo <= 0.005:
-                    plan_estado = "PAGADO" if tot_pagado > 0 else "CUBIERTO_BECA"
-                elif tot_pagado > 0 or tot_beca > 0:
+                    plan_estado = "PAGADO" if (tot_pagado > 0 or tot_descuento > 0) else "CUBIERTO_BECA"
+                elif tot_pagado > 0 or tot_beca > 0 or tot_descuento > 0:
                     plan_estado = "PARCIAL"
                 else:
                     plan_estado = "PENDIENTE"
                 db.execute(
                     text("""
                         UPDATE sgetecba.planes_pago_estudiante
-                        SET total_pagado = :pagado, total_beca = :beca, saldo = :saldo,
-                            estado = :estado, actualizado_en = now()
+                        SET total_pagado = :pagado, total_beca = :beca, total_descuento = :descuento,
+                            saldo = :saldo, estado = :estado, actualizado_en = now()
                         WHERE id = :pid
                     """),
-                    {"pagado": tot_pagado, "beca": tot_beca, "saldo": saldo, "estado": plan_estado, "pid": plan_id},
+                    {
+                        "pagado": tot_pagado,
+                        "beca": tot_beca,
+                        "descuento": tot_descuento,
+                        "saldo": saldo,
+                        "estado": plan_estado,
+                        "pid": plan_id,
+                    },
                 )
 
     db.commit()
@@ -2597,6 +2903,7 @@ def eliminar_plan_pago(
 @router.get("/comprobantes/{grupo_comprobante}/pdf")
 def descargar_comprobante_pago(
     grupo_comprobante: str,
+    incluir_descuento: bool = Query(default=False),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> Response:
@@ -2613,12 +2920,40 @@ def descargar_comprobante_pago(
     datos["fecha_pago"] = _fmt_fecha(rows[0].get("fecha_pago"))
     datos["hora_pago"] = _fmt_hora(rows[0].get("creado_en"))
 
+    if incluir_descuento:
+        descuento = db.execute(
+            text("""
+                SELECT d.porcentaje, d.subtotal, d.monto_descuento, d.total_pagado,
+                       d.motivo, d.documento_url, d.creado_en, d.detalle,
+                       COALESCE(u.nombre_completo, 'Caja TECBA') AS aplicado_por
+                FROM sgetecba.descuentos_plan d
+                LEFT JOIN sgetecba.usuarios u ON u.id = d.aplicado_por_id
+                WHERE d.grupo_comprobante = :grupo
+                ORDER BY d.id DESC
+                LIMIT 1
+            """),
+            {"grupo": grupo_comprobante},
+        ).mappings().first()
+        if descuento:
+            datos["descuento_info"] = {
+                "porcentaje": float(descuento["porcentaje"] or 0),
+                "subtotal": float(descuento["subtotal"] or 0),
+                "monto_descuento": float(descuento["monto_descuento"] or 0),
+                "total_pagado": float(descuento["total_pagado"] or 0),
+                "motivo": descuento["motivo"],
+                "documento_url": descuento["documento_url"],
+                "aplicado_por": descuento["aplicado_por"],
+                "fecha": _fmt_fecha(descuento["creado_en"]),
+                "detalle": descuento["detalle"] or [],
+            }
+
     from app.services.comprobante_pago_pdf import generar_comprobante_pago_pdf
     contenido = generar_comprobante_pago_pdf(datos)
+    suffix = "_con_descuento" if incluir_descuento and datos.get("descuento_info") else ""
     return Response(
         content=contenido,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="Comprobante_{grupo_comprobante}.pdf"'},
+        headers={"Content-Disposition": f'attachment; filename="Comprobante_{grupo_comprobante}{suffix}.pdf"'},
     )
 
 
@@ -2685,6 +3020,7 @@ def descargar_plan_pago_pdf(
             "descuento": 0,
             "monto": float(item.get("monto") or 0),
             "monto_beca": float(item.get("monto_beca") or 0),
+            "monto_descuento": float(item.get("monto_descuento") or 0),
             "monto_pagado": float(item.get("monto_pagado") or 0),
             "estado": item.get("estado") or "PENDIENTE",
         }
@@ -2752,6 +3088,7 @@ def descargar_plan_pago_pdf(
         "gran_total": float(plan["total_plan"] or 0),
         "total_pagado": float(plan["total_pagado"] or 0),
         "total_beca": float(plan.get("total_beca") or 0),
+        "total_descuento": float(plan.get("total_descuento") or 0),
         "anticipo_aplicado": float(plan["anticipo_aplicado"] or 0),
         "saldo": float(plan["saldo"] or 0),
         "estado": plan.get("estado") or "PENDIENTE",
@@ -2770,6 +3107,7 @@ def descargar_plan_pago_pdf(
         monto = float(item.get("monto") or 0)
         pagado = float(item.get("monto_pagado") or 0)
         beca = float(item.get("monto_beca") or 0)
+        descuento = float(item.get("monto_descuento") or 0)
         cuotas.append({
             "nro": item.get("nro_cuota") or item["id"],
             "concepto": item.get("descripcion") or "Cuota",
@@ -2777,8 +3115,9 @@ def descargar_plan_pago_pdf(
             "mes": mes_txt,
             "monto": monto,
             "monto_beca": beca,
+            "monto_descuento": descuento,
             "monto_pagado": pagado,
-            "saldo": max(0.0, monto - beca - pagado),
+            "saldo": max(0.0, monto - beca - pagado - descuento),
             "estado": item.get("estado") or "PENDIENTE",
         })
     if cuotas:
@@ -3093,7 +3432,7 @@ def reporte_morosidad(
             ) AS cuotas_vencidas,
             COUNT(i.id) AS total_items,
             COUNT(i.id) FILTER (WHERE i.estado = 'PAGADO') AS items_pagados,
-            COALESCE(SUM(i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0)) 
+            COALESCE(SUM(i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0) - COALESCE(i.monto_descuento, 0)) 
                      FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
                        AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
                      ), 0) AS monto_mora,
@@ -3106,7 +3445,7 @@ def reporte_morosidad(
                     'monto', i.monto,
                     'monto_pagado', COALESCE(i.monto_pagado, 0),
                     'monto_beca', COALESCE(i.monto_beca, 0),
-                    'saldo_item', (i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0)),
+                    'saldo_item', (i.monto - COALESCE(i.monto_pagado, 0) - COALESCE(i.monto_beca, 0) - COALESCE(i.monto_descuento, 0)),
                     'estado', i.estado
                 ) ORDER BY i.orden, i.id
             ) FILTER (WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
@@ -4420,6 +4759,17 @@ def auditoria_cobros_pagos(
                 OR e.cedula_identidad ILIKE :search
                 OR p.numero_recibo ILIKE :search
                 OR p.grupo_comprobante ILIKE :search
+                OR (
+                    p.grupo_comprobante IS NOT NULL
+                    AND p.grupo_comprobante IN (
+                        SELECT p2.grupo_comprobante
+                        FROM sgetecba.pagos_estudiante p2
+                        WHERE p2.numero_recibo ILIKE :search
+                          AND p2.grupo_comprobante IS NOT NULL
+                          AND p2.estado = 'REGISTRADO'
+                          AND p2.eliminado_en IS NULL
+                    )
+                )
             )
         """)
         params["search"] = term
@@ -4445,39 +4795,76 @@ def auditoria_cobros_pagos(
         params
     ).mappings().first()
 
-    total_count = int(totales_row["total_filas"] or 0)
+    total_count = int(totales_row["cantidad_operaciones"] or 0)
+    total_registros = int(totales_row["total_filas"] or 0)
 
-    # Detalle paginado de cobros
+    # Detalle paginado agrupado por operación (grupo de comprobante)
     rows = db.execute(
         text(f"""
             SELECT
-                p.id,
-                p.numero_recibo,
-                p.grupo_comprobante,
-                p.concepto,
-                p.descripcion,
-                p.monto,
-                p.metodo_pago,
-                p.fecha_pago,
-                p.creado_en,
-                p.turno_caja_id,
-                p.observacion,
-                p.estado,
-                e.id AS estudiante_id,
-                e.nombre_completo AS estudiante_nombre,
-                e.cedula_identidad AS estudiante_ci,
-                COALESCE(c.nombre, 'Sin Carrera') AS carrera_nombre,
-                COALESCE(u.id, p.registrado_por_id) AS cajero_id,
-                COALESCE(u.nombre_completo, 'Operador de Cajas') AS cajero_nombre,
-                COALESCE(u.nombre_usuario, 'cajas') AS cajero_usuario
+                COALESCE(NULLIF(p.grupo_comprobante, ''), 'REC-' || p.id) AS op_key,
+                MIN(p.id) AS id,
+                COALESCE(MAX(p.grupo_comprobante), MAX(p.numero_recibo)) AS numero_recibo,
+                MAX(p.grupo_comprobante) AS grupo_comprobante,
+                COUNT(*) AS cantidad_cuotas,
+                STRING_AGG(DISTINCT p.concepto, ', ') AS concepto,
+                CASE
+                    WHEN COUNT(*) > 1 THEN
+                        COUNT(*)::text || ' cuotas · ' || MIN(p.descripcion) || ' → ' || MAX(p.descripcion)
+                    ELSE MAX(p.descripcion)
+                END AS descripcion,
+                SUM(p.monto) AS monto,
+                SUM(COALESCE(p.descuento_aplicado, 0)) AS descuento_aplicado,
+                MAX(p.metodo_pago) AS metodo_pago,
+                MIN(p.fecha_pago) AS fecha_pago,
+                MIN(p.creado_en) AS creado_en,
+                MAX(p.creado_en) AS max_creado_en,
+                MAX(p.turno_caja_id) AS turno_caja_id,
+                MAX(p.observacion) AS observacion,
+                MAX(p.estado) AS estado,
+                MAX(e.id) AS estudiante_id,
+                MAX(e.nombre_completo) AS estudiante_nombre,
+                MAX(e.cedula_identidad) AS estudiante_ci,
+                MAX(COALESCE(c.nombre, 'Sin Carrera')) AS carrera_nombre,
+                MAX(COALESCE(u.id, p.registrado_por_id)) AS cajero_id,
+                MAX(COALESCE(u.nombre_completo, 'Operador de Cajas')) AS cajero_nombre,
+                MAX(COALESCE(u.nombre_usuario, 'cajas')) AS cajero_usuario,
+                MAX(d.porcentaje) AS descuento_pct,
+                MAX(d.subtotal) AS descuento_subtotal,
+                MAX(d.monto_descuento) AS descuento_monto,
+                MAX(d.motivo) AS descuento_motivo,
+                MAX(d.documento_url) AS descuento_documento_url,
+                MAX(du.nombre_completo) AS descuento_aplicado_por,
+                MAX(d.creado_en) AS descuento_creado_en,
+                json_agg(
+                    json_build_object(
+                        'numero_recibo', p.numero_recibo,
+                        'descripcion', p.descripcion,
+                        'nro_cuota', i.nro_cuota,
+                        'monto', p.monto,
+                        'descuento_aplicado', COALESCE(p.descuento_aplicado, 0)
+                    )
+                    ORDER BY COALESCE(i.nro_cuota, 999999), p.id
+                ) AS cuotas_detalle
             FROM sgetecba.pagos_estudiante p
             JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
             LEFT JOIN sgetecba.matriculaciones m ON m.id = p.matriculacion_id
             LEFT JOIN sgetecba.carreras c ON c.id = m.carrera_id
             LEFT JOIN sgetecba.turnos_caja tc ON tc.id = p.turno_caja_id
             LEFT JOIN sgetecba.usuarios u ON u.id = COALESCE(p.registrado_por_id, tc.usuario_id)
+            LEFT JOIN sgetecba.plan_pago_items i ON i.id = p.plan_item_id
+            LEFT JOIN LATERAL (
+                SELECT d.porcentaje, d.subtotal, d.monto_descuento, d.motivo,
+                       d.documento_url, d.creado_en, d.aplicado_por_id
+                FROM sgetecba.descuentos_plan d
+                WHERE d.grupo_comprobante = p.grupo_comprobante
+                ORDER BY d.id DESC
+                LIMIT 1
+            ) d ON TRUE
+            LEFT JOIN sgetecba.usuarios du ON du.id = d.aplicado_por_id
             WHERE {where_sql}
-            ORDER BY p.creado_en DESC, p.id DESC
+            GROUP BY COALESCE(NULLIF(p.grupo_comprobante, ''), 'REC-' || p.id)
+            ORDER BY MAX(p.creado_en) DESC, MAX(p.id) DESC
             LIMIT :limit OFFSET :offset
         """),
         params
@@ -4489,9 +4876,11 @@ def auditoria_cobros_pagos(
             "id": r["id"],
             "numero_recibo": r["numero_recibo"],
             "grupo_comprobante": r["grupo_comprobante"],
+            "cantidad_cuotas": int(r["cantidad_cuotas"] or 1),
             "concepto": r["concepto"],
             "descripcion": r["descripcion"],
             "monto": float(r["monto"] or 0),
+            "descuento_aplicado": float(r["descuento_aplicado"] or 0),
             "metodo_pago": r["metodo_pago"],
             "fecha_pago": r["fecha_pago"].isoformat() if r["fecha_pago"] else None,
             "hora": r["creado_en"].strftime("%H:%M:%S") if r["creado_en"] else None,
@@ -4506,11 +4895,20 @@ def auditoria_cobros_pagos(
             "cajero_id": r["cajero_id"],
             "cajero_nombre": r["cajero_nombre"],
             "cajero_usuario": r["cajero_usuario"],
+            "descuento_pct": float(r["descuento_pct"] or 0),
+            "descuento_subtotal": float(r["descuento_subtotal"] or 0),
+            "descuento_monto": float(r["descuento_monto"] or 0),
+            "descuento_motivo": r["descuento_motivo"],
+            "descuento_documento_url": r["descuento_documento_url"],
+            "descuento_aplicado_por": r["descuento_aplicado_por"],
+            "descuento_creado_en": r["descuento_creado_en"].isoformat() if r["descuento_creado_en"] else None,
+            "cuotas_detalle": r["cuotas_detalle"] or [],
         })
 
     return {
         "items": items,
         "total": total_count,
+        "total_registros": total_registros,
         "page": page,
         "page_size": page_size,
         "totales": {
@@ -4607,7 +5005,8 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
             text("""
                 SELECT plan_id, COUNT(*) as cuotas_count
                 FROM sgetecba.plan_pago_items
-                WHERE plan_id = ANY(:pids) AND (estado != 'PAGADO' OR monto_pagado < monto)
+                WHERE plan_id = ANY(:pids)
+                  AND (monto - COALESCE(monto_beca, 0) - COALESCE(monto_descuento, 0) - COALESCE(monto_pagado, 0)) > 0.005
                 GROUP BY plan_id
             """),
             {"pids": plan_ids_con_saldo}

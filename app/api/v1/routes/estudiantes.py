@@ -1803,6 +1803,7 @@ def _build_estudiante_estado_cuenta_dict(
         SELECT ppe.id, ppe.estudiante_id, ppe.matriculacion_id, ppe.periodo_academico_id,
                ppe.total_plan, ppe.total_inicial, ppe.total_colegiatura, ppe.anticipo_aplicado,
                ppe.total_pagado, ppe.saldo, ppe.estado, ppe.observacion, ppe.total_beca,
+               ppe.total_descuento,
                ppe.fecha_generacion,
                p.nombre AS periodo_nombre,
                COALESCE(p.anio_pensum, EXTRACT(YEAR FROM p.fecha_inicio)::int, 2026) AS gestion,
@@ -1855,12 +1856,17 @@ def _build_estudiante_estado_cuenta_dict(
         total_pagado = float(p_dict.get("total_pagado") or 0)
         saldo = float(p_dict.get("saldo") or 0)
         total_beca = float(p_dict.get("total_beca") or 0)
-        monto_original = round(total_plan + total_beca, 2)
-        pct_pagado = round((total_pagado / total_plan * 100), 1) if total_plan > 0 else 0.0
+        total_descuento = float(p_dict.get("total_descuento") or 0)
+        monto_original = round(total_plan, 2)
+        monto_final = round(max(0.0, total_plan - total_beca - total_descuento), 2)
+        if monto_final > 0.01:
+            pct_pagado = round((total_pagado / monto_final * 100), 1)
+        else:
+            pct_pagado = 100.0 if saldo <= 0.01 else 0.0
         pct_pagado = min(100.0, max(0.0, pct_pagado))
 
         estado_db = str(p_dict.get("estado") or "PENDIENTE").upper()
-        if saldo <= 0.01 and total_pagado > 0:
+        if saldo <= 0.01 and (total_pagado > 0 or total_descuento > 0 or total_beca > 0):
             estado_disp = "Al día (Plan completado)"
         elif total_pagado > 0:
             estado_disp = "Pago parcial"
@@ -1871,9 +1877,9 @@ def _build_estudiante_estado_cuenta_dict(
             "total_plan": total_plan,
             "total_pagado": total_pagado,
             "saldo_pendiente": saldo,
-            "descuento_aplicado": total_beca,
+            "descuento_aplicado": round(total_beca + total_descuento, 2),
             "monto_original": monto_original,
-            "monto_final": total_plan,
+            "monto_final": monto_final,
             "porcentaje_pagado": pct_pagado,
             "estado": estado_db,
             "estado_display": estado_disp,
@@ -1888,8 +1894,8 @@ def _build_estudiante_estado_cuenta_dict(
             "total_inicial": float(p_dict.get("total_inicial") or 0),
             "anticipo_aplicado": float(p_dict.get("anticipo_aplicado") or 0),
             "monto_original": monto_original,
-            "descuentos_aplicados": total_beca,
-            "monto_final": total_plan,
+            "descuentos_aplicados": round(total_beca + total_descuento, 2),
+            "monto_final": monto_final,
             "total_pagado": total_pagado,
             "saldo_pendiente": saldo,
             "estado": estado_db,
@@ -1900,7 +1906,7 @@ def _build_estudiante_estado_cuenta_dict(
         items_sql = text("""
             SELECT ppi.id, ppi.plan_id, ppi.tipo, ppi.nro_cuota, ppi.descripcion,
                    ppi.fecha_vencimiento, ppi.monto, ppi.monto_pagado, ppi.monto_beca,
-                   ppi.estado, ppi.orden, ppi.beca_id,
+                   ppi.monto_descuento, ppi.estado, ppi.orden, ppi.beca_id,
                    tb.nombre AS tipo_beca_nombre,
                    (
                        SELECT json_agg(json_build_object(
@@ -1926,14 +1932,16 @@ def _build_estudiante_estado_cuenta_dict(
             monto_cuota = float(it["monto"] or 0)
             monto_pag = float(it["monto_pagado"] or 0)
             monto_beca_item = float(it["monto_beca"] or 0)
-            saldo_item = max(0.0, round(monto_cuota - monto_pag, 2))
-            monto_orig_item = round(monto_cuota + monto_beca_item, 2)
+            monto_descuento_item = float(it["monto_descuento"] or 0)
+            monto_final_item = max(0.0, round(monto_cuota - monto_beca_item - monto_descuento_item, 2))
+            saldo_item = max(0.0, round(monto_final_item - monto_pag, 2))
+            monto_orig_item = round(monto_cuota, 2)
 
             f_venc = it.get("fecha_vencimiento")
             f_venc_str = f_venc.strftime("%d/%m/%Y") if f_venc else "Al matricularse"
 
             estado_item = str(it.get("estado") or "PENDIENTE").upper()
-            if saldo_item <= 0.01 and monto_pag > 0:
+            if saldo_item <= 0.01 and (monto_pag > 0 or monto_beca_item > 0 or monto_descuento_item > 0):
                 estado_item = "PAGADO"
             elif f_venc and f_venc < hoy and saldo_item > 0.01:
                 estado_item = "VENCIDO"
@@ -1949,8 +1957,8 @@ def _build_estudiante_estado_cuenta_dict(
                 "concepto": it["descripcion"] or f"Cuota {it['nro_cuota']}",
                 "fecha_vencimiento": f_venc_str,
                 "monto_original": monto_orig_item,
-                "descuento_aplicado": monto_beca_item,
-                "monto_final": monto_cuota,
+                "descuento_aplicado": round(monto_beca_item + monto_descuento_item, 2),
+                "monto_final": monto_final_item,
                 "monto_pagado": monto_pag,
                 "saldo_pendiente": saldo_item,
                 "estado": estado_item,
@@ -2008,6 +2016,7 @@ def _build_estudiante_estado_cuenta_dict(
     becas_rows = [dict(r) for r in db.execute(becas_sql, {"eid": estudiante_id}).mappings().all()]
 
     total_descuento_beca = float(plan_row["total_beca"] or 0) if plan_row else 0.0
+    total_descuento_plan = float(plan_row["total_descuento"] or 0) if plan_row else 0.0
     beneficios_list = []
     for b in becas_rows:
         pct = float(b["porcentaje_real"] or b["porcentaje_catalogo"] or 0)
@@ -2023,10 +2032,10 @@ def _build_estudiante_estado_cuenta_dict(
         })
 
     becas_descuentos = {
-        "tiene_beneficio": len(beneficios_list) > 0 or total_descuento_beca > 0,
+        "tiene_beneficio": len(beneficios_list) > 0 or total_descuento_beca > 0 or total_descuento_plan > 0,
         "beneficios": beneficios_list,
         "monto_original": resumen_plan["monto_original"],
-        "descuento_aplicado": total_descuento_beca,
+        "descuento_aplicado": round(total_descuento_beca + total_descuento_plan, 2),
         "monto_final": resumen_plan["monto_final"],
     }
 

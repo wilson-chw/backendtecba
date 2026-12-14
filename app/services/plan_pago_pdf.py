@@ -159,6 +159,7 @@ def generar_plan_pago_pdf(datos: Dict[str, Any]) -> bytes:
                 Paragraph("Concepto", st_th),
                 Paragraph("Monto (Bs)", st_th),
                 Paragraph("Beca (Bs)", st_th),
+                Paragraph("Descuento (Bs)", st_th),
                 Paragraph("A cargo (Bs)", st_th),
                 Paragraph("Pagado (Bs)", st_th),
                 Paragraph("Estado", st_th),
@@ -166,28 +167,32 @@ def generar_plan_pago_pdf(datos: Dict[str, Any]) -> bytes:
             for c in cargos:
                 monto = float(c.get("monto") or 0)
                 beca = float(c.get("monto_beca") or 0)
+                descuento = float(c.get("monto_descuento") or 0)
                 pagado = float(c.get("monto_pagado") or 0)
                 estado = c.get("estado") or ("PAGADO" if monto <= 0 else ("PARCIAL" if pagado > 0 else "PENDIENTE"))
                 cargos_rows.append([
                     Paragraph(c.get("concepto") or "Cargo", st_td_bold),
                     Paragraph(f"Bs {monto:.2f}", st_td_right),
                     Paragraph(f"Bs {beca:.2f}", st_td_right),
-                    Paragraph(f"Bs {max(0.0, monto - beca):.2f}", st_td_right),
+                    Paragraph(f"Bs {descuento:.2f}", st_td_right),
+                    Paragraph(f"Bs {max(0.0, monto - beca - descuento):.2f}", st_td_right),
                     Paragraph(f"Bs {pagado:.2f}", st_td_right),
                     Paragraph(_estado_html(estado), st_td_center),
                 ])
             total_cargos = sum(float(c.get("monto") or 0) for c in cargos)
             total_cargos_beca = sum(float(c.get("monto_beca") or 0) for c in cargos)
+            total_cargos_descuento = sum(float(c.get("monto_descuento") or 0) for c in cargos)
             total_cargos_pagado = sum(float(c.get("monto_pagado") or 0) for c in cargos)
             cargos_rows.append([
                 Paragraph("SUBTOTAL INICIAL", st_td_bold),
                 Paragraph(f"Bs {total_cargos:.2f}", st_td_right),
                 Paragraph(f"Bs {total_cargos_beca:.2f}", st_td_right),
-                Paragraph(f"Bs {max(0.0, total_cargos - total_cargos_beca):.2f}", st_td_right),
+                Paragraph(f"Bs {total_cargos_descuento:.2f}", st_td_right),
+                Paragraph(f"Bs {max(0.0, total_cargos - total_cargos_beca - total_cargos_descuento):.2f}", st_td_right),
                 Paragraph(f"Bs {total_cargos_pagado:.2f}", st_td_right),
                 Paragraph("", st_td),
             ])
-            t_cargos = Table(cargos_rows, colWidths=[_PW * 0.30, _PW * 0.12, _PW * 0.12, _PW * 0.14, _PW * 0.14, _PW * 0.18])
+            t_cargos = Table(cargos_rows, colWidths=[_PW * 0.27, _PW * 0.10, _PW * 0.10, _PW * 0.10, _PW * 0.14, _PW * 0.13, _PW * 0.16])
         else:
             cargos_rows = [[
                 Paragraph("Concepto", st_th),
@@ -271,6 +276,7 @@ def generar_plan_pago_pdf(datos: Dict[str, Any]) -> bytes:
                 Paragraph("Vencimiento", st_th),
                 Paragraph("Monto (Bs)", st_th),
                 Paragraph("Beca (Bs)", st_th),
+                Paragraph("Descuento (Bs)", st_th),
                 Paragraph("A cargo (Bs)", st_th),
                 Paragraph("Pagado (Bs)", st_th),
                 Paragraph("Estado", st_th),
@@ -279,25 +285,27 @@ def generar_plan_pago_pdf(datos: Dict[str, Any]) -> bytes:
         for c in cuotas:
             monto = float(c.get("monto", 0) or 0)
             beca = float(c.get("monto_beca", 0) or 0)
+            descuento = float(c.get("monto_descuento", 0) or 0)
             pagado = float(c.get("monto_pagado", 0) or 0)
             saldo = c.get("saldo")
             if saldo is None:
-                saldo = max(0.0, monto - beca - pagado)
-            estado = c.get("estado") or ("PAGADO" if monto <= 0 else ("PARCIAL" if pagado > 0 or beca > 0 else "PENDIENTE"))
+                saldo = max(0.0, monto - beca - descuento - pagado)
+            estado = c.get("estado") or ("PAGADO" if monto <= 0 else ("PARCIAL" if pagado > 0 or beca > 0 or descuento > 0 else "PENDIENTE"))
             cuotas_rows.append([
                 Paragraph(f"Nº {c.get('nro')}", st_td_center),
                 Paragraph(c.get("concepto", f"Cuota {c.get('nro')}"), st_td),
                 Paragraph(c.get("fecha_vencimiento", ""), st_td_center),
                 Paragraph(f"Bs {monto:.2f}", st_td_right),
                 Paragraph(f"Bs {beca:.2f}", st_td_right),
-                Paragraph(f"Bs {max(0.0, monto - beca):.2f}", st_td_right),
+                Paragraph(f"Bs {descuento:.2f}", st_td_right),
+                Paragraph(f"Bs {max(0.0, monto - beca - descuento):.2f}", st_td_right),
                 Paragraph(f"Bs {pagado:.2f}", st_td_right),
                 Paragraph(_estado_html(str(estado)), st_td_center),
             ])
 
         t_cuotas = Table(cuotas_rows, colWidths=[
-            _PW * 0.06, _PW * 0.23, _PW * 0.12, _PW * 0.115, _PW * 0.105,
-            _PW * 0.115, _PW * 0.10, _PW * 0.155,
+            _PW * 0.06, _PW * 0.21, _PW * 0.11, _PW * 0.10, _PW * 0.09,
+            _PW * 0.09, _PW * 0.11, _PW * 0.09, _PW * 0.14,
         ])
         t_cuotas.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), NARANJA),
@@ -314,24 +322,27 @@ def generar_plan_pago_pdf(datos: Dict[str, Any]) -> bytes:
     gran_total = float(plan.get("gran_total", 0) or 0)
     total_pagado = float(plan.get("total_pagado", 0) or 0)
     total_beca = float(plan.get("total_beca", 0) or 0)
+    total_descuento = float(plan.get("total_descuento", 0) or 0)
     saldo = plan.get("saldo")
     if saldo is None:
-        saldo = max(0.0, gran_total - total_beca - total_pagado)
+        saldo = max(0.0, gran_total - total_beca - total_pagado - total_descuento)
     saldo = float(saldo)
 
     seccion += 1
     story.append(Paragraph(f"{seccion}. RESUMEN DEL PLAN", st_sec_title))
 
-    if total_beca > 0:
+    if total_beca > 0 or total_descuento > 0:
         resumen_totales = [[
             Paragraph("TOTAL DEL PLAN", st_td_bold),
             Paragraph(f"Bs {gran_total:.2f}", st_td_right),
             Paragraph("BECA APLICADA", st_td_bold),
             Paragraph(f"Bs {total_beca:.2f}", st_td_right),
+            Paragraph("DESCUENTO", st_td_bold),
+            Paragraph(f"Bs {total_descuento:.2f}", st_td_right),
             Paragraph("SALDO A CARGO", st_td_bold),
             Paragraph(f"Bs {saldo:.2f}", st_td_right),
         ]]
-        resumen_col_widths = [_PW * 0.16, _PW * 0.17, _PW * 0.16, _PW * 0.17, _PW * 0.17, _PW * 0.17]
+        resumen_col_widths = [_PW * 0.14, _PW * 0.13, _PW * 0.13, _PW * 0.11, _PW * 0.12, _PW * 0.11, _PW * 0.14, _PW * 0.12]
     else:
         resumen_totales = [[
             Paragraph("TOTAL DEL PLAN", st_td_bold),

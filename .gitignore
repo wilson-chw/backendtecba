@@ -1,4 +1,4 @@
-﻿venv/
+venv/
 .venv/
 .env
 .env.*
@@ -10,3 +10,6 @@ __pycache__/
 .vscode/
 .idea/
 *.log
+
+# Instancia PostgreSQL local restaurada
+localdb/

@@ -2,6 +2,7 @@ import io
 import os
 from pathlib import Path
 from typing import Any, Dict
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -271,6 +272,58 @@ def _crear_bloque_comprobante(datos: Dict[str, Any], tipo_copia: str, ancho: flo
     flowables.append(table_pagos)
 
     # Resumen breve de saldo si existe plan
+    total_descuento = sum(float(p.get("descuento_aplicado") or 0) for p in pagos)
+    if total_descuento > 0:
+        flowables.append(Spacer(1, 2))
+        flowables.append(
+            Paragraph(
+                f"<b>Descuento autorizado:</b> {_fmt(total_descuento)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+                f"<b>Total del plan:</b> {_fmt(float(plan.get('total_plan') or 0))}",
+                st_sub,
+            )
+        )
+
+    descuento_info = datos.get("descuento_info")
+    if descuento_info:
+        flowables.append(Spacer(1, 3))
+        flowables.append(Paragraph("<b>INFORMACIÓN DEL DESCUENTO APLICADO</b>", st_sub))
+        resumen_descuento = (
+            f"<b>Porcentaje:</b> {float(descuento_info.get('porcentaje') or 0):.2f}% &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<b>Subtotal:</b> {_fmt(descuento_info.get('subtotal'))} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<b>Descuento:</b> {_fmt(descuento_info.get('monto_descuento'))} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<b>Pagado:</b> {_fmt(descuento_info.get('total_pagado'))}"
+        )
+        flowables.append(Paragraph(resumen_descuento, st_sub))
+
+        motivo = str(descuento_info.get("motivo") or "").strip()
+        if motivo:
+            flowables.append(Paragraph(f"<b>Motivo / observación:</b> {escape(motivo)}", st_sub))
+
+        documento_url = str(descuento_info.get("documento_url") or "").strip()
+        if documento_url:
+            nombre_documento = os.path.basename(documento_url.split("?", 1)[0]) or "Documento de autorización"
+            url_segura = escape(documento_url, {'"': "&quot;"})
+            flowables.append(
+                Paragraph(
+                    f'<b>Documento de autorización:</b> '
+                    f'<link href="{url_segura}" color="#1d4ed8">{escape(nombre_documento)}</link>',
+                    st_sub,
+                )
+            )
+        else:
+            flowables.append(Paragraph("<b>Documento de autorización:</b> No se adjuntó documento.", st_sub))
+
+        aplicado_por = str(descuento_info.get("aplicado_por") or "").strip()
+        fecha_descuento = str(descuento_info.get("fecha") or "").strip()
+        if aplicado_por or fecha_descuento:
+            flowables.append(
+                Paragraph(
+                    f"<b>Aplicado por:</b> {escape(aplicado_por or 'Caja TECBA')} &nbsp;&nbsp;|&nbsp;&nbsp; "
+                    f"<b>Fecha:</b> {escape(fecha_descuento or '-')}",
+                    st_sub,
+                )
+            )
+
     saldo = plan.get("saldo")
     if saldo is not None:
         flowables.append(Spacer(1, 2))
@@ -417,11 +470,14 @@ def generar_reporte_pagos_pdf(datos: Dict[str, Any]) -> bytes:
     st_td = ParagraphStyle("_r_td", fontName="Helvetica", fontSize=7.5, textColor=NEGRO)
     st_td_r = ParagraphStyle("_r_tdr", fontName="Helvetica-Bold", fontSize=7.5, textColor=NAVY, alignment=2)
 
-    rows = [[Paragraph(h, st_th) for h in ["Concepto", "Tipo", "Fecha", "Nº Recibo", "Método", "Monto (Bs)"]]]
+    rows = [[Paragraph(h, st_th) for h in ["Concepto", "Tipo", "Fecha", "Nº Recibo", "Método", "Monto (Bs)", "Descuento (Bs)"]]]
     total = 0.0
+    total_descuento = 0.0
     for p in datos.get("pagos", []):
         m = float(p.get("monto") or 0)
+        d = float(p.get("descuento_aplicado") or 0)
         total += m
+        total_descuento += d
         rows.append([
             Paragraph(p.get("descripcion") or "Pago", st_td),
             Paragraph(p.get("tipo") or p.get("concepto") or "-", st_td),
@@ -429,17 +485,19 @@ def generar_reporte_pagos_pdf(datos: Dict[str, Any]) -> bytes:
             Paragraph(p.get("numero_recibo") or "-", st_td),
             Paragraph(p.get("metodo_pago") or "-", st_td),
             Paragraph(_money(m), st_td_r),
+            Paragraph(_money(d) if d > 0 else "—", st_td_r),
         ])
     rows.append([
-        Paragraph("<b>TOTAL PAGADO</b>", st_td),
+        Paragraph("<b>TOTAL</b>", st_td),
         Paragraph("", st_td),
         Paragraph("", st_td),
         Paragraph("", st_td),
         Paragraph("", st_td),
         Paragraph(f"<b>{_fmt(total)}</b>", st_td_r),
+        Paragraph(f"<b>{_fmt(total_descuento)}</b>", st_td_r),
     ])
 
-    col_w = [pw * 0.28, pw * 0.12, pw * 0.12, pw * 0.22, pw * 0.10, pw * 0.16]
+    col_w = [pw * 0.26, pw * 0.10, pw * 0.11, pw * 0.19, pw * 0.09, pw * 0.13, pw * 0.12]
     t = Table(rows, colWidths=col_w)
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),
