@@ -140,6 +140,9 @@ class EstudianteReinscripcionMKT(BaseModel):
 
 class EstudianteEstadoUpdate(BaseModel):
     estado_estudiante_id: int
+    causa: str | None = None
+    observacion: str | None = None
+    documento_url: str | None = None
 
 
 class EstudiantesEstadoLoteIn(BaseModel):

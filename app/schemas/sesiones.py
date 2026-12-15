@@ -113,6 +113,14 @@ class LicenciaCreate(BaseModel):
     fecha_fin: date
     motivo: str
     documento_adjunto: str | None = None
+    estado_anterior_id: int | None = None
+    actualizar_estado: bool = False
+
+
+class LicenciaUpdate(BaseModel):
+    fecha_inicio: date
+    fecha_fin: date
+    motivo: str | None = None
 
 
 class LicenciaRead(BaseModel):
@@ -127,4 +135,5 @@ class LicenciaRead(BaseModel):
     activo: bool
     registrado_por: int | None = None
     registrado_por_nombre: str | None = None
+    estado_anterior_id: int | None = None
     creado_en: datetime

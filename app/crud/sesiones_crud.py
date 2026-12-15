@@ -7,10 +7,12 @@ from app.schemas.sesiones import (
     GuardarAsistenciaDocentePayload,
     LicenciaCreate,
     LicenciaRead,
+    LicenciaUpdate,
     SesionCreate,
     SesionRead,
     SesionUpdate,
 )
+from app.services.licencias_service import estado_retorno_por_defecto
 
 _SELECT_SESION = """
     SELECT
@@ -525,6 +527,7 @@ def list_licencias(
                 lic.activo,
                 lic.registrado_por,
                 u.nombre_completo AS registrado_por_nombre,
+                lic.estado_anterior_id,
                 lic.creado_en
             FROM sgetecba.licencias_estudiantes lic
             JOIN sgetecba.estudiantes e ON e.id = lic.estudiante_id
@@ -548,6 +551,7 @@ def list_licencias(
             activo=bool(r["activo"]),
             registrado_por=r.get("registrado_por"),
             registrado_por_nombre=r.get("registrado_por_nombre"),
+            estado_anterior_id=r.get("estado_anterior_id"),
             creado_en=r["creado_en"],
         )
         for r in rows
@@ -555,12 +559,59 @@ def list_licencias(
 
 
 def create_licencia(db: Session, data: LicenciaCreate, user_id: int) -> LicenciaRead:
+    estado_anterior_id = data.estado_anterior_id
+    actualizar_estado = bool(data.actualizar_estado)
+
+    estudiante = db.execute(
+        text("""
+            SELECT e.estado_estudiante_id, UPPER(COALESCE(ee.codigo, '')) AS estado_codigo
+            FROM sgetecba.estudiantes e
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            WHERE e.id = :eid
+        """),
+        {"eid": data.estudiante_id},
+    ).mappings().first()
+
+    if actualizar_estado and estudiante:
+        if estudiante["estado_codigo"] == "LICENCIA":
+            # Si ya estaba en licencia, conservamos el estado anterior registrado.
+            if not estado_anterior_id or int(estado_anterior_id) == int(estudiante["estado_estudiante_id"] or 0):
+                estado_anterior_id = db.execute(
+                    text("""
+                        SELECT estado_anterior_id
+                        FROM sgetecba.licencias_estudiantes
+                        WHERE estudiante_id = :eid
+                          AND activo = TRUE
+                          AND eliminado_en IS NULL
+                          AND estado_anterior_id IS NOT NULL
+                        ORDER BY id DESC
+                        LIMIT 1
+                    """),
+                    {"eid": data.estudiante_id},
+                ).scalar()
+        elif not estado_anterior_id:
+            estado_anterior_id = estudiante["estado_estudiante_id"]
+
+    # Nunca guardamos LICENCIA como estado anterior.
+    if estado_anterior_id:
+        codigo_anterior = db.execute(
+            text("SELECT UPPER(COALESCE(codigo, '')) FROM sgetecba.estados_estudiante WHERE id = :id"),
+            {"id": int(estado_anterior_id)},
+        ).scalar()
+        if codigo_anterior == "LICENCIA":
+            estado_anterior_id = None
+
+    if actualizar_estado and not estado_anterior_id:
+        estado_anterior_id = estado_retorno_por_defecto(db, data.estudiante_id)
+
     res = db.execute(
         text("""
             INSERT INTO sgetecba.licencias_estudiantes
-                (estudiante_id, fecha_inicio, fecha_fin, motivo, documento_adjunto, registrado_por, activo)
+                (estudiante_id, fecha_inicio, fecha_fin, motivo, documento_adjunto,
+                 registrado_por, activo, estado_anterior_id)
             VALUES
-                (:estudiante_id, :fecha_inicio, :fecha_fin, :motivo, :documento_adjunto, :user_id, true)
+                (:estudiante_id, :fecha_inicio, :fecha_fin, :motivo, :documento_adjunto,
+                 :user_id, true, :estado_anterior_id)
             RETURNING id
         """),
         {
@@ -570,9 +621,28 @@ def create_licencia(db: Session, data: LicenciaCreate, user_id: int) -> Licencia
             "motivo": data.motivo,
             "documento_adjunto": data.documento_adjunto,
             "user_id": user_id,
+            "estado_anterior_id": estado_anterior_id,
         },
     )
     licencia_id = res.scalar_one()
+
+    if actualizar_estado:
+        db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET estado_estudiante_id = (
+                        SELECT id FROM sgetecba.estados_estudiante
+                        WHERE UPPER(codigo) = 'LICENCIA' LIMIT 1
+                    ),
+                    actualizado_en = now()
+                WHERE id = :eid
+                  AND EXISTS (
+                      SELECT 1 FROM sgetecba.estados_estudiante
+                      WHERE UPPER(codigo) = 'LICENCIA'
+                  )
+            """),
+            {"eid": data.estudiante_id},
+        )
 
     # Si ya se llamó lista en esas fechas y tenía AUSENTE (id=2), cambiar automáticamente a JUSTIFICADO (id=4)
     db.execute(
@@ -599,6 +669,39 @@ def create_licencia(db: Session, data: LicenciaCreate, user_id: int) -> Licencia
     db.commit()
     lics = list_licencias(db=db, estudiante_id=data.estudiante_id)
     return next(l for l in lics if l.id == licencia_id)
+
+
+def update_licencia(db: Session, licencia_id: int, data: LicenciaUpdate) -> LicenciaRead | None:
+    row = db.execute(
+        text("""
+            SELECT id, estudiante_id
+            FROM sgetecba.licencias_estudiantes
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
+        {"id": licencia_id},
+    ).mappings().first()
+    if not row:
+        return None
+
+    db.execute(
+        text("""
+            UPDATE sgetecba.licencias_estudiantes
+            SET fecha_inicio = :fecha_inicio,
+                fecha_fin = :fecha_fin,
+                motivo = COALESCE(:motivo, motivo),
+                actualizado_en = now()
+            WHERE id = :id
+        """),
+        {
+            "fecha_inicio": data.fecha_inicio,
+            "fecha_fin": data.fecha_fin,
+            "motivo": (data.motivo.strip() if isinstance(data.motivo, str) else data.motivo),
+            "id": licencia_id,
+        },
+    )
+    db.commit()
+    lics = list_licencias(db=db, estudiante_id=int(row["estudiante_id"]))
+    return next((l for l in lics if l.id == licencia_id), None)
 
 
 def delete_licencia(db: Session, licencia_id: int) -> bool:

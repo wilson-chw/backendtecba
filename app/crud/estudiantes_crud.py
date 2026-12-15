@@ -436,11 +436,70 @@ def delete_estudiante(db: Session, estudiante_id: int) -> bool:
     return result.rowcount > 0
 
 
-def update_estado_estudiante(db: Session, estudiante_id: int, data: EstudianteEstadoUpdate) -> EstudianteRead | None:
+def update_estado_estudiante(
+    db: Session,
+    estudiante_id: int,
+    data: EstudianteEstadoUpdate,
+    user_id: int | None = None,
+) -> EstudianteRead | None:
+    actual = db.execute(
+        text("""
+            SELECT estado_estudiante_id
+            FROM sgetecba.estudiantes
+            WHERE id = :estudiante_id AND eliminado_en IS NULL
+        """),
+        {"estudiante_id": estudiante_id},
+    ).scalar()
+    if actual is None:
+        return None
+
     db.execute(
-        text("UPDATE sgetecba.estudiantes SET estado_estudiante_id = :estado_estudiante_id WHERE id = :estudiante_id AND eliminado_en IS NULL"),
+        text("""
+            UPDATE sgetecba.estudiantes
+            SET estado_estudiante_id = :estado_estudiante_id,
+                actualizado_en = now()
+            WHERE id = :estudiante_id AND eliminado_en IS NULL
+        """),
         {"estado_estudiante_id": data.estado_estudiante_id, "estudiante_id": estudiante_id},
     )
+
+    # Si el estudiante sale del estado LICENCIA, cerramos sus licencias activas.
+    db.execute(
+        text("""
+            UPDATE sgetecba.licencias_estudiantes
+            SET activo = FALSE,
+                actualizado_en = now()
+            WHERE estudiante_id = :eid
+              AND activo = TRUE
+              AND eliminado_en IS NULL
+              AND :nuevo <> (
+                  SELECT id FROM sgetecba.estados_estudiante
+                  WHERE UPPER(codigo) = 'LICENCIA' LIMIT 1
+              )
+        """),
+        {"eid": estudiante_id, "nuevo": int(data.estado_estudiante_id)},
+    )
+
+    if int(actual) != int(data.estado_estudiante_id):
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.historial_estados_estudiante
+                    (estudiante_id, estado_anterior_id, estado_nuevo_id, causa,
+                     observacion, documento_url, registrado_por_id)
+                VALUES
+                    (:eid, :anterior, :nuevo, :causa, :observacion, :documento, :uid)
+            """),
+            {
+                "eid": estudiante_id,
+                "anterior": int(actual),
+                "nuevo": int(data.estado_estudiante_id),
+                "causa": data.causa,
+                "observacion": data.observacion,
+                "documento": data.documento_url,
+                "uid": user_id,
+            },
+        )
+
     db.commit()
     return get_estudiante_by_id(db=db, estudiante_id=estudiante_id)
 

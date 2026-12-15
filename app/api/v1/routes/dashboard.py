@@ -8,6 +8,7 @@ from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, DOCENTE_ONLY_ROLES, INSCRIPTION_ROLES, ROLE_MKT
 from app.schemas.dashboard import DashboardResumen, DashboardDocenteResumen, DashboardMKTResumen
 from app.services.dashboard_service import get_dashboard_resumen, get_dashboard_docente_resumen, get_dashboard_mkt_resumen
+from app.services.licencias_service import licencia_dict, sincronizar_licencias
 
 router = APIRouter()
 
@@ -48,6 +49,7 @@ def dashboard_academico_resumen_periodos(
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ) -> dict:
     """Resumen académico por períodos seleccionados con desglose de estudiantes."""
+    sincronizar_licencias(db, commit=True)
     periodos_rows = db.execute(
         text("""
             SELECT id, nombre, codigo, COALESCE(activo, false) AS activo, COALESCE(actual, false) AS actual
@@ -89,6 +91,10 @@ def dashboard_academico_resumen_periodos(
             "becados": 0,
             "abandonos": 0,
             "congelados": 0,
+            "licencias": 0,
+            "licencias_vigentes": 0,
+            "licencias_programadas": 0,
+            "licencias_sin_fechas": 0,
             "estudiantes": [],
         }
 
@@ -104,7 +110,11 @@ def dashboard_academico_resumen_periodos(
             COALESCE(t.nombre, 'Sin Turno') AS turno_nombre,
             COALESCE(g.codigo, g.nombre, 'Sin Grupo') AS grupo_nombre,
             (p.id IS NOT NULL) AS tiene_plan,
-            (b.id IS NOT NULL) AS es_becado
+            (b.id IS NOT NULL) AS es_becado,
+            lic.id AS licencia_id,
+            lic.fecha_inicio AS licencia_fecha_inicio,
+            lic.fecha_fin AS licencia_fecha_fin,
+            lic.motivo AS licencia_motivo
         FROM sgetecba.estudiantes e
         JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
         LEFT JOIN sgetecba.matriculaciones m
@@ -124,6 +134,22 @@ def dashboard_academico_resumen_periodos(
             WHERE be.estudiante_id = e.id AND be.activo = true AND be.eliminado_en IS NULL
             ORDER BY be.id DESC LIMIT 1
         ) b ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT l.id, l.fecha_inicio, l.fecha_fin, l.motivo
+            FROM sgetecba.licencias_estudiantes l
+            WHERE l.estudiante_id = e.id
+              AND l.activo = TRUE
+              AND l.eliminado_en IS NULL
+            ORDER BY
+                CASE
+                    WHEN CURRENT_DATE BETWEEN l.fecha_inicio AND l.fecha_fin THEN 0
+                    WHEN l.fecha_inicio > CURRENT_DATE THEN 1
+                    ELSE 2
+                END,
+                l.fecha_inicio DESC,
+                l.id DESC
+            LIMIT 1
+        ) lic ON TRUE
         WHERE (m.id IS NOT NULL OR p.id IS NOT NULL)
           AND e.eliminado_en IS NULL
         ORDER BY e.id, p.id DESC
@@ -138,6 +164,10 @@ def dashboard_academico_resumen_periodos(
     becados = 0
     abandonos = 0
     congelados = 0
+    licencias = 0
+    licencias_vigentes = 0
+    licencias_programadas = 0
+    licencias_sin_fechas = 0
     carreras_count: dict[str, int] = {}
     grupos_count: dict[tuple[str, str, str], int] = {}
 
@@ -145,6 +175,16 @@ def dashboard_academico_resumen_periodos(
         st = (r["estado_codigo"] or "INSCRITO").upper()
         tiene_plan = bool(r["tiene_plan"])
         es_becado = bool(r["es_becado"])
+        lic_info = (
+            licencia_dict(
+                r["licencia_fecha_inicio"],
+                r["licencia_fecha_fin"],
+                r["licencia_motivo"],
+                int(r["licencia_id"]) if r["licencia_id"] is not None else None,
+            )
+            if st == "LICENCIA"
+            else None
+        )
 
         if st == "INSCRITO":
             total_inscritos += 1
@@ -154,6 +194,15 @@ def dashboard_academico_resumen_periodos(
             abandonos += 1
         elif st == "CONGELADO":
             congelados += 1
+        elif st == "LICENCIA":
+            licencias += 1
+            lic_estado = (lic_info or {}).get("licencia_estado") or "SIN_FECHAS"
+            if lic_estado == "VIGENTE":
+                licencias_vigentes += 1
+            elif lic_estado == "PROGRAMADA":
+                licencias_programadas += 1
+            else:
+                licencias_sin_fechas += 1
 
         if tiene_plan:
             con_plan_pagos += 1
@@ -176,6 +225,13 @@ def dashboard_academico_resumen_periodos(
             "carrera_nombre": r["carrera_nombre"],
             "tiene_plan": tiene_plan,
             "es_becado": es_becado,
+            "licencia_id": (lic_info or {}).get("licencia_id"),
+            "licencia_fecha_inicio": (lic_info or {}).get("licencia_fecha_inicio"),
+            "licencia_fecha_fin": (lic_info or {}).get("licencia_fecha_fin"),
+            "licencia_retorno": (lic_info or {}).get("licencia_retorno"),
+            "licencia_motivo": (lic_info or {}).get("licencia_motivo"),
+            "licencia_estado": (lic_info or {}).get("licencia_estado") or ("SIN_FECHAS" if st == "LICENCIA" else None),
+            "es_licencia_vigente": bool((lic_info or {}).get("es_licencia_vigente")),
         })
 
     return {
@@ -187,6 +243,10 @@ def dashboard_academico_resumen_periodos(
         "becados": becados,
         "abandonos": abandonos,
         "congelados": congelados,
+        "licencias": licencias,
+        "licencias_vigentes": licencias_vigentes,
+        "licencias_programadas": licencias_programadas,
+        "licencias_sin_fechas": licencias_sin_fechas,
         "carreras_resumen": [
             {"carrera_nombre": k, "cantidad": v}
             for k, v in sorted(carreras_count.items(), key=lambda x: x[1], reverse=True)

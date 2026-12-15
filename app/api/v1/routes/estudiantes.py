@@ -43,6 +43,11 @@ from app.services.estudiantes_excel import (
     importar_estudiantes_excel_stream,
 )
 from app.services.estudiantes_identificadores import generar_identificadores
+from app.services.licencias_service import (
+    estado_licencia,
+    fecha_retorno_licencia,
+    sincronizar_licencias,
+)
 from app.schemas.common import GeneroRead, PaginatedResponse
 from app.schemas.estudiantes import (
     EstadoEstudianteRead,
@@ -2258,6 +2263,187 @@ def descargar_recibo_pdf(
     )
 
 
+@router.get("/estado-registros")
+def listar_registros_estado_estudiante(
+    estudiante_id: Optional[int] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
+) -> list[dict]:
+    """Historial reciente de licencias temporales y cambios de estado académico."""
+    sincronizar_licencias(db, commit=True)
+
+    filtro_hist = " AND h.estudiante_id = :eid" if estudiante_id else ""
+    filtro_lic = " AND l.estudiante_id = :eid" if estudiante_id else ""
+    filtro_est = " AND e.id = :eid" if estudiante_id else ""
+    params = {"eid": estudiante_id, "limit": limit}
+    hoy = date.today()
+
+    historial_rows = db.execute(
+        text(f"""
+            SELECT
+                h.id,
+                h.estudiante_id,
+                e.nombre_completo,
+                COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+                COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+                ea.codigo AS estado_anterior_codigo,
+                ea.nombre AS estado_anterior_nombre,
+                en.codigo AS estado_nuevo_codigo,
+                en.nombre AS estado_nuevo_nombre,
+                h.causa,
+                h.observacion,
+                h.documento_url,
+                h.fecha_cambio,
+                COALESCE(u.nombre_completo, 'Sistema') AS usuario_nombre,
+                ed.codigo AS estado_actual_codigo,
+                ed.nombre AS estado_actual_nombre
+            FROM sgetecba.historial_estados_estudiante h
+            JOIN sgetecba.estudiantes e ON e.id = h.estudiante_id
+            LEFT JOIN sgetecba.estados_estudiante ea ON ea.id = h.estado_anterior_id
+            LEFT JOIN sgetecba.estados_estudiante en ON en.id = h.estado_nuevo_id
+            LEFT JOIN sgetecba.estados_estudiante ed ON ed.id = e.estado_estudiante_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = h.registrado_por_id
+            WHERE 1 = 1 {filtro_hist}
+            ORDER BY h.fecha_cambio DESC
+            LIMIT :limit
+        """),
+        params,
+    ).mappings().all()
+
+    licencias_rows = db.execute(
+        text(f"""
+            SELECT
+                l.id,
+                l.estudiante_id,
+                e.nombre_completo,
+                COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+                COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+                l.fecha_inicio,
+                l.fecha_fin,
+                l.motivo,
+                l.documento_adjunto,
+                l.activo,
+                l.estado_anterior_id,
+                l.creado_en,
+                COALESCE(u.nombre_completo, 'Sistema') AS usuario_nombre,
+                ed.codigo AS estado_actual_codigo,
+                ed.nombre AS estado_actual_nombre
+            FROM sgetecba.licencias_estudiantes l
+            JOIN sgetecba.estudiantes e ON e.id = l.estudiante_id
+            LEFT JOIN sgetecba.estados_estudiante ed ON ed.id = e.estado_estudiante_id
+            LEFT JOIN sgetecba.usuarios u ON u.id = l.registrado_por
+            WHERE l.eliminado_en IS NULL {filtro_lic}
+            ORDER BY l.creado_en DESC, l.id DESC
+            LIMIT :limit
+        """),
+        params,
+    ).mappings().all()
+
+    sin_fechas_rows = db.execute(
+        text(f"""
+            SELECT
+                e.id AS estudiante_id,
+                e.nombre_completo,
+                COALESCE(e.cedula_identidad, '') AS cedula_identidad,
+                COALESCE(e.codigo_estudiante, '') AS codigo_estudiante,
+                ed.codigo AS estado_actual_codigo,
+                ed.nombre AS estado_actual_nombre,
+                COALESCE(e.actualizado_en, e.creado_en, now()) AS fecha_referencia
+            FROM sgetecba.estudiantes e
+            JOIN sgetecba.estados_estudiante ed ON ed.id = e.estado_estudiante_id
+            WHERE UPPER(COALESCE(ed.codigo, '')) = 'LICENCIA'
+              AND e.eliminado_en IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sgetecba.licencias_estudiantes l
+                  WHERE l.estudiante_id = e.id
+                    AND l.activo = TRUE
+                    AND l.eliminado_en IS NULL
+              )
+              {filtro_est}
+            ORDER BY e.nombre_completo
+            LIMIT :limit
+        """),
+        params,
+    ).mappings().all()
+
+    registros: list[dict] = []
+
+    for h in historial_rows:
+        registros.append({
+            "id": f"hist-{h['id']}",
+            "tipo": "CAMBIO_ESTADO",
+            "estudiante_id": int(h["estudiante_id"]),
+            "estudiante_nombre": h["nombre_completo"],
+            "cedula_identidad": h["cedula_identidad"],
+            "codigo_estudiante": h["codigo_estudiante"],
+            "fecha": h["fecha_cambio"].isoformat() if h["fecha_cambio"] else None,
+            "estado_anterior_codigo": h["estado_anterior_codigo"],
+            "estado_anterior_nombre": h["estado_anterior_nombre"],
+            "estado_nuevo_codigo": h["estado_nuevo_codigo"],
+            "estado_nuevo_nombre": h["estado_nuevo_nombre"],
+            "estado_actual_codigo": h["estado_actual_codigo"],
+            "estado_actual_nombre": h["estado_actual_nombre"],
+            "causa": h["causa"],
+            "observacion": h["observacion"],
+            "documento_url": h["documento_url"],
+            "usuario_nombre": h["usuario_nombre"],
+            "licencia_id": None,
+            "es_editable": False,
+        })
+
+    for l in licencias_rows:
+        est_lic = estado_licencia(l["fecha_inicio"], l["fecha_fin"], hoy)
+        retorno = fecha_retorno_licencia(l["fecha_fin"])
+        editable = bool(l["activo"]) and est_lic in ("VIGENTE", "PROGRAMADA")
+        registros.append({
+            "id": f"lic-{l['id']}",
+            "tipo": "LICENCIA",
+            "estudiante_id": int(l["estudiante_id"]),
+            "estudiante_nombre": l["nombre_completo"],
+            "cedula_identidad": l["cedula_identidad"],
+            "codigo_estudiante": l["codigo_estudiante"],
+            "fecha": l["creado_en"].isoformat() if l["creado_en"] else None,
+            "fecha_inicio": l["fecha_inicio"].isoformat() if l["fecha_inicio"] else None,
+            "fecha_fin": l["fecha_fin"].isoformat() if l["fecha_fin"] else None,
+            "retorno": retorno.isoformat() if retorno else None,
+            "estado_licencia": est_lic,
+            "motivo": l["motivo"],
+            "activo": bool(l["activo"]),
+            "documento_url": l["documento_adjunto"],
+            "usuario_nombre": l["usuario_nombre"],
+            "estado_actual_codigo": l["estado_actual_codigo"],
+            "estado_actual_nombre": l["estado_actual_nombre"],
+            "licencia_id": int(l["id"]),
+            "es_editable": editable,
+        })
+
+    for s in sin_fechas_rows:
+        registros.append({
+            "id": f"sinfechas-{s['estudiante_id']}",
+            "tipo": "LICENCIA_SIN_FECHAS",
+            "estudiante_id": int(s["estudiante_id"]),
+            "estudiante_nombre": s["nombre_completo"],
+            "cedula_identidad": s["cedula_identidad"],
+            "codigo_estudiante": s["codigo_estudiante"],
+            "fecha": s["fecha_referencia"].isoformat() if s["fecha_referencia"] else None,
+            "fecha_inicio": None,
+            "fecha_fin": None,
+            "retorno": None,
+            "estado_licencia": "SIN_FECHAS",
+            "motivo": None,
+            "usuario_nombre": "—",
+            "estado_actual_codigo": s["estado_actual_codigo"],
+            "estado_actual_nombre": s["estado_actual_nombre"],
+            "licencia_id": None,
+            "es_editable": True,
+        })
+
+    registros.sort(key=lambda r: r.get("fecha") or "", reverse=True)
+    return registros[:limit]
+
+
 @router.get("/{estudiante_id}", response_model=EstudianteRead)
 def get_estudiante(
     estudiante_id: int,
@@ -2416,7 +2602,12 @@ def cambiar_estado_estudiante(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
 ) -> EstudianteRead:
-    estudiante = update_estado_estudiante(db=db, estudiante_id=estudiante_id, data=data)
+    estudiante = update_estado_estudiante(
+        db=db,
+        estudiante_id=estudiante_id,
+        data=data,
+        user_id=current_user.get("user_id"),
+    )
     if not estudiante:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
     emit_entity_event(

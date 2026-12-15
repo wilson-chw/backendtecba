@@ -13,6 +13,12 @@ from app.core.roles import ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
 from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
 from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
+from app.services.licencias_service import (
+    estado_licencia,
+    fecha_retorno_licencia,
+    licencia_dict,
+    sincronizar_licencias,
+)
 from app.services.padron_deudores_pdf import generar_padron_deudores_pdf, generar_padron_estudiantes_pdf
 from app.services.reporte_cobros_cajera_pdf import generar_reporte_cobros_cajera_pdf
 
@@ -262,6 +268,8 @@ def dashboard_caja(
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> dict:
     """Indicadores de Caja: segmentación de estudiantes por período y balance financiero."""
+    sincronizar_licencias(db, commit=True)
+
     # 1. Obtener todos los períodos académicos disponibles
     periodos_disponibles_rows = db.execute(
         text("""
@@ -310,6 +318,11 @@ def dashboard_caja(
             "becados": 0,
             "abandonos": 0,
             "congelados": 0,
+            "licencias": 0,
+            "licencias_vigentes": 0,
+            "licencias_programadas": 0,
+            "licencias_sin_fechas": 0,
+            "saldo_licencias": 0.0,
             "preinscritos": 0,
             "planes": 0,
             "total_plan": 0.0,
@@ -322,6 +335,7 @@ def dashboard_caja(
                 "becados_institucional": 0,
                 "abandonos": 0,
                 "congelados": 0,
+                "licencias": 0,
                 "total": 0,
             },
             "cajeros_resumen": [],
@@ -348,7 +362,11 @@ def dashboard_caja(
             COALESCE(p.saldo, 0) AS saldo,
             COALESCE(b.condicion, 'REGULAR') AS condicion,
             b.id AS beca_id,
-            p.estado AS estado_plan
+            p.estado AS estado_plan,
+            lic.id AS licencia_id,
+            lic.fecha_inicio AS licencia_fecha_inicio,
+            lic.fecha_fin AS licencia_fecha_fin,
+            lic.motivo AS licencia_motivo
         FROM sgetecba.estudiantes e
         JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
         LEFT JOIN sgetecba.matriculaciones m 
@@ -375,6 +393,22 @@ def dashboard_caja(
             WHERE be.estudiante_id = e.id AND be.activo = true AND be.eliminado_en IS NULL
             ORDER BY be.id DESC LIMIT 1
         ) b ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT l.id, l.fecha_inicio, l.fecha_fin, l.motivo
+            FROM sgetecba.licencias_estudiantes l
+            WHERE l.estudiante_id = e.id
+              AND l.activo = TRUE
+              AND l.eliminado_en IS NULL
+            ORDER BY
+                CASE
+                    WHEN CURRENT_DATE BETWEEN l.fecha_inicio AND l.fecha_fin THEN 0
+                    WHEN l.fecha_inicio > CURRENT_DATE THEN 1
+                    ELSE 2
+                END,
+                l.fecha_inicio DESC,
+                l.id DESC
+            LIMIT 1
+        ) lic ON TRUE
         WHERE (m.id IS NOT NULL OR p.id IS NOT NULL)
           AND e.eliminado_en IS NULL
         ORDER BY e.id, p.id DESC
@@ -387,6 +421,11 @@ def dashboard_caja(
     inscritos_count = 0
     abandonos_count = 0
     congelados_count = 0
+    licencias_count = 0
+    licencias_vigentes_count = 0
+    licencias_programadas_count = 0
+    licencias_sin_fechas_count = 0
+    saldo_licencias_acum = 0.0
     preinscritos_count = 0
     inscritos_con_plan_count = 0
     becados_social_count = 0
@@ -446,6 +485,17 @@ def dashboard_caja(
         total_pagado_acum += t_pagado
         total_becas_acum += t_beca
 
+        lic_info = (
+            licencia_dict(
+                r["licencia_fecha_inicio"],
+                r["licencia_fecha_fin"],
+                r["licencia_motivo"],
+                int(r["licencia_id"]) if r["licencia_id"] is not None else None,
+            )
+            if st_code == "LICENCIA"
+            else None
+        )
+
         # Clasificación por estado académico
         if st_code == "INSCRITO":
             inscritos_count += 1
@@ -463,6 +513,16 @@ def dashboard_caja(
             abandonos_count += 1
         elif st_code == "CONGELADO":
             congelados_count += 1
+        elif st_code == "LICENCIA":
+            licencias_count += 1
+            saldo_licencias_acum += t_saldo
+            lic_estado = (lic_info or {}).get("licencia_estado") or "SIN_FECHAS"
+            if lic_estado == "VIGENTE":
+                licencias_vigentes_count += 1
+            elif lic_estado == "PROGRAMADA":
+                licencias_programadas_count += 1
+            else:
+                licencias_sin_fechas_count += 1
         elif st_code == "PREINSCRITO":
             preinscritos_count += 1
 
@@ -478,6 +538,7 @@ def dashboard_caja(
                 "becados": 0,
                 "abandonos": 0,
                 "congelados": 0,
+                "licencias": 0,
                 "inscritos_con_plan": 0,
                 "planes": 0,
                 "total_plan": 0.0,
@@ -497,6 +558,8 @@ def dashboard_caja(
             c_entry["abandonos"] += 1
         elif st_code == "CONGELADO":
             c_entry["congelados"] += 1
+        elif st_code == "LICENCIA":
+            c_entry["licencias"] += 1
 
         if st_code == "INSCRITO" and cond in ("BECADO", "BECADO_INSTITUCIONAL"):
             c_entry["becados"] += 1
@@ -527,6 +590,13 @@ def dashboard_caja(
             "total_pagado": t_pagado,
             "saldo": t_saldo,
             "estado_plan": r["estado_plan"],
+            "licencia_id": (lic_info or {}).get("licencia_id"),
+            "licencia_fecha_inicio": (lic_info or {}).get("licencia_fecha_inicio"),
+            "licencia_fecha_fin": (lic_info or {}).get("licencia_fecha_fin"),
+            "licencia_retorno": (lic_info or {}).get("licencia_retorno"),
+            "licencia_motivo": (lic_info or {}).get("licencia_motivo"),
+            "licencia_estado": (lic_info or {}).get("licencia_estado") or ("SIN_FECHAS" if st_code == "LICENCIA" else None),
+            "es_licencia_vigente": bool((lic_info or {}).get("es_licencia_vigente")),
         })
 
     carreras_list = sorted(
@@ -635,6 +705,11 @@ def dashboard_caja(
         "inscritos_con_plan": inscritos_con_plan_count,
         "abandonos": abandonos_count,
         "congelados": congelados_count,
+        "licencias": licencias_count,
+        "licencias_vigentes": licencias_vigentes_count,
+        "licencias_programadas": licencias_programadas_count,
+        "licencias_sin_fechas": licencias_sin_fechas_count,
+        "saldo_licencias": round(saldo_licencias_acum, 2),
         "becados": total_becados,
         "planes": planes_count,
         "total_plan": total_plan_acum,
@@ -648,6 +723,7 @@ def dashboard_caja(
             "becados_institucional": becados_institucional_count,
             "abandonos": abandonos_count,
             "congelados": congelados_count,
+            "licencias": licencias_count,
             "total": len(estudiantes_detalle),
         },
         "cajeros_resumen": cajeros_resumen,
@@ -3399,6 +3475,7 @@ def reporte_morosidad(
 ) -> dict:
     """Reporte avanzado de morosidad/estado de pagos con filtros múltiples:
     carrera, turno, grupo, período, modalidad, mes/año, nivel de atraso, estado de pago."""
+    sincronizar_licencias(db, commit=True)
 
     # ── 1) Consulta base: todos los estudiantes inscriptos con plan de pago ──
     sql = """
@@ -3426,6 +3503,10 @@ def reporte_morosidad(
             e.activo AS estudiante_activo,
             COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
             COALESCE(ee.nombre, 'Activo') AS estado_estudiante,
+            lic.id AS licencia_id,
+            lic.fecha_inicio AS licencia_fecha_inicio,
+            lic.fecha_fin AS licencia_fecha_fin,
+            lic.motivo AS licencia_motivo,
             COUNT(i.id) FILTER (
                 WHERE i.estado IN ('PENDIENTE', 'PARCIAL')
                   AND (i.fecha_vencimiento IS NULL OR i.fecha_vencimiento <= CURRENT_DATE)
@@ -3460,6 +3541,22 @@ def reporte_morosidad(
         LEFT JOIN sgetecba.grupos g ON g.id = m.grupo_id
         LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = COALESCE(p.periodo_academico_id, m.periodo_academico_id)
         LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = pa.modalidad_academica_id
+        LEFT JOIN LATERAL (
+            SELECT l.id, l.fecha_inicio, l.fecha_fin, l.motivo
+            FROM sgetecba.licencias_estudiantes l
+            WHERE l.estudiante_id = e.id
+              AND l.activo = TRUE
+              AND l.eliminado_en IS NULL
+            ORDER BY
+                CASE
+                    WHEN CURRENT_DATE BETWEEN l.fecha_inicio AND l.fecha_fin THEN 0
+                    WHEN l.fecha_inicio > CURRENT_DATE THEN 1
+                    ELSE 2
+                END,
+                l.fecha_inicio DESC,
+                l.id DESC
+            LIMIT 1
+        ) lic ON TRUE
         JOIN sgetecba.plan_pago_items i ON i.plan_id = p.id
         WHERE p.eliminado_en IS NULL AND e.eliminado_en IS NULL
     """
@@ -3517,7 +3614,8 @@ def reporte_morosidad(
                  c.id, c.nombre, t.id, t.nombre, g.id, g.nombre,
                  pa.id, pa.nombre, pa.codigo, ma.nombre,
                  p.id, p.total_plan, p.total_pagado, p.saldo, p.estado,
-                 ee.codigo, ee.nombre
+                 ee.codigo, ee.nombre,
+                 lic.id, lic.fecha_inicio, lic.fecha_fin, lic.motivo
     """
 
     # Filtrar solo morosos si se solicita explícitamente
@@ -3586,6 +3684,17 @@ def reporte_morosidad(
 
         es_abandono = (est_act is False) or (est_cod in ("ABANDONO", "RETIRADO", "INACTIVO", "SUSPENDIDO"))
         es_congelado = (est_cod == "CONGELADO")
+        es_licencia = (est_cod == "LICENCIA")
+        lic_info = (
+            licencia_dict(
+                r.get("licencia_fecha_inicio"),
+                r.get("licencia_fecha_fin"),
+                r.get("licencia_motivo"),
+                int(r["licencia_id"]) if r.get("licencia_id") is not None else None,
+            )
+            if es_licencia
+            else None
+        )
 
         if es_abandono:
             estado_calc = "ABANDONO"
@@ -3597,6 +3706,19 @@ def reporte_morosidad(
             cat = "CONGELADO"
             cat_label = "Matrícula Congelada"
             condicion_academica = "CONGELADO"
+        elif es_licencia:
+            estado_calc = "LICENCIA"
+            cat = "LICENCIA"
+            lic_estado = (lic_info or {}).get("licencia_estado") or "SIN_FECHAS"
+            lic_retorno = (lic_info or {}).get("licencia_retorno")
+            if lic_estado == "PROGRAMADA":
+                inicio = (lic_info or {}).get("licencia_fecha_inicio")
+                cat_label = f"Licencia programada (inicia {inicio})"
+            elif lic_estado == "SIN_FECHAS":
+                cat_label = "Licencia temporal (sin fechas registradas)"
+            else:
+                cat_label = f"Licencia temporal (retorna {lic_retorno})"
+            condicion_academica = "LICENCIA"
         elif vencidas == 0 and saldo_val <= 0:
             estado_calc = "AL_DIA"
             cat = "AL_DIA"
@@ -3626,11 +3748,13 @@ def reporte_morosidad(
         # Filtro por estado_academico
         if estado_academico:
             ea = estado_academico.upper()
-            if ea == "REGULARES" and (es_abandono or es_congelado):
+            if ea == "REGULARES" and (es_abandono or es_congelado or es_licencia):
                 continue
             elif ea == "ABANDONO" and not es_abandono:
                 continue
             elif ea == "CONGELADO" and not es_congelado:
+                continue
+            elif ea == "LICENCIA" and not es_licencia:
                 continue
 
         if nivel_atraso and nivel_atraso.upper() != cat:
@@ -3648,6 +3772,8 @@ def reporte_morosidad(
             elif ep == "ABANDONO" and estado_calc != "ABANDONO":
                 continue
             elif ep == "CONGELADO" and estado_calc != "CONGELADO":
+                continue
+            elif ep == "LICENCIA" and estado_calc != "LICENCIA":
                 continue
 
         # Solo computar en mora activa exigible si NO es abandono ni congelado
@@ -3692,6 +3818,14 @@ def reporte_morosidad(
             "condicion_academica": condicion_academica,
             "es_baja": es_abandono,
             "es_congelado": es_congelado,
+            "es_licencia": es_licencia,
+            "licencia_id": (lic_info or {}).get("licencia_id"),
+            "licencia_fecha_inicio": (lic_info or {}).get("licencia_fecha_inicio"),
+            "licencia_fecha_fin": (lic_info or {}).get("licencia_fecha_fin"),
+            "licencia_retorno": (lic_info or {}).get("licencia_retorno"),
+            "licencia_motivo": (lic_info or {}).get("licencia_motivo"),
+            "licencia_estado": (lic_info or {}).get("licencia_estado") or ("SIN_FECHAS" if es_licencia else None),
+            "es_licencia_vigente": bool((lic_info or {}).get("es_licencia_vigente")),
             "cuotas_detalle": items_mora if vencidas > 0 else [],
         }
 
@@ -3704,7 +3838,7 @@ def reporte_morosidad(
     turnos_map: dict[str, dict] = {}
     grupos_map: dict[str, dict] = {}
     periodos_map: dict[str, dict] = {}
-    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0, "AL_DIA": 0, "PENDIENTE": 0, "ABANDONO": 0, "CONGELADO": 0}
+    niveles_mora = {"LEVE": 0, "MEDIA": 0, "SEVERA": 0, "AL_DIA": 0, "PENDIENTE": 0, "ABANDONO": 0, "CONGELADO": 0, "LICENCIA": 0}
 
     for it in items:
         # Por Carrera
@@ -3717,6 +3851,7 @@ def reporte_morosidad(
                 "morosos": 0,
                 "al_dia": 0,
                 "pendientes": 0,
+                "licencias": 0,
                 "total_plan": 0.0,
                 "total_pagado": 0.0,
                 "monto_mora": 0.0,
@@ -3731,6 +3866,8 @@ def reporte_morosidad(
             carreras_map[car]["morosos"] += 1
         elif it["estado_pago"] == "AL_DIA":
             carreras_map[car]["al_dia"] += 1
+        elif it["estado_pago"] == "LICENCIA":
+            carreras_map[car]["licencias"] += 1
         else:
             carreras_map[car]["pendientes"] += 1
 
@@ -3743,6 +3880,7 @@ def reporte_morosidad(
                 "total_estudiantes": 0,
                 "morosos": 0,
                 "al_dia": 0,
+                "licencias": 0,
                 "monto_mora": 0.0,
             }
         turnos_map[tur]["total_estudiantes"] += 1
@@ -3751,6 +3889,8 @@ def reporte_morosidad(
             turnos_map[tur]["morosos"] += 1
         elif it["estado_pago"] == "AL_DIA":
             turnos_map[tur]["al_dia"] += 1
+        elif it["estado_pago"] == "LICENCIA":
+            turnos_map[tur]["licencias"] += 1
 
         # Por Grupo
         grp = it["grupo_nombre"]
@@ -3760,12 +3900,15 @@ def reporte_morosidad(
                 "grupo_id": it["grupo_id"],
                 "total_estudiantes": 0,
                 "morosos": 0,
+                "licencias": 0,
                 "monto_mora": 0.0,
             }
         grupos_map[grp]["total_estudiantes"] += 1
         grupos_map[grp]["monto_mora"] += it["monto_mora"]
         if it["estado_pago"] == "MOROSO":
             grupos_map[grp]["morosos"] += 1
+        elif it["estado_pago"] == "LICENCIA":
+            grupos_map[grp]["licencias"] += 1
 
         # Por Período Académico (Semestral vs Anual vs Modular)
         per = it["periodo_nombre"]
@@ -3779,6 +3922,7 @@ def reporte_morosidad(
                 "morosos": 0,
                 "al_dia": 0,
                 "pendientes": 0,
+                "licencias": 0,
                 "total_plan": 0.0,
                 "total_pagado": 0.0,
                 "monto_mora": 0.0,
@@ -3793,6 +3937,8 @@ def reporte_morosidad(
             periodos_map[per]["morosos"] += 1
         elif it["estado_pago"] == "AL_DIA":
             periodos_map[per]["al_dia"] += 1
+        elif it["estado_pago"] == "LICENCIA":
+            periodos_map[per]["licencias"] += 1
         else:
             periodos_map[per]["pendientes"] += 1
 
@@ -3801,6 +3947,19 @@ def reporte_morosidad(
     morosos_count = niveles_mora["LEVE"] + niveles_mora["MEDIA"] + niveles_mora["SEVERA"]
     abandonos_count = niveles_mora["ABANDONO"]
     congelados_count = niveles_mora["CONGELADO"]
+    licencias_count = niveles_mora["LICENCIA"]
+    licencias_vigentes_count = sum(
+        1 for it in items
+        if it["estado_pago"] == "LICENCIA" and it.get("licencia_estado") == "VIGENTE"
+    )
+    licencias_programadas_count = sum(
+        1 for it in items
+        if it["estado_pago"] == "LICENCIA" and it.get("licencia_estado") == "PROGRAMADA"
+    )
+    licencias_sin_fechas_count = sum(
+        1 for it in items
+        if it["estado_pago"] == "LICENCIA" and it.get("licencia_estado") == "SIN_FECHAS"
+    )
 
     return {
         "total_estudiantes": len(items),
@@ -3809,6 +3968,10 @@ def reporte_morosidad(
         "total_estudiantes_pendientes": niveles_mora["PENDIENTE"],
         "total_estudiantes_abandonos": abandonos_count,
         "total_estudiantes_congelados": congelados_count,
+        "total_estudiantes_licencias": licencias_count,
+        "total_estudiantes_licencias_vigentes": licencias_vigentes_count,
+        "total_estudiantes_licencias_programadas": licencias_programadas_count,
+        "total_estudiantes_licencias_sin_fechas": licencias_sin_fechas_count,
         "total_monto_mora": total_deuda_general,
         "total_plan_global": total_plan_global,
         "total_pagado_global": total_pagado_global,
@@ -4965,7 +5128,11 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 COALESCE(ppe.total_pagado, 0) as total_pagado,
                 COALESCE(ppe.total_beca, 0) as total_beca,
                 COALESCE(ppe.saldo, 0) as saldo,
-                COALESCE(ppe.estado, 'ACTIVO') as plan_estado
+                COALESCE(ppe.estado, 'ACTIVO') as plan_estado,
+                lic.id AS licencia_id,
+                lic.fecha_inicio AS licencia_fecha_inicio,
+                lic.fecha_fin AS licencia_fecha_fin,
+                lic.motivo AS licencia_motivo
             FROM sgetecba.planes_pago_estudiante ppe
             JOIN sgetecba.estudiantes e ON e.id = ppe.estudiante_id
             LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
@@ -4991,6 +5158,22 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 ORDER BY ins.id DESC
                 LIMIT 1
             ) niv ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT l.id, l.fecha_inicio, l.fecha_fin, l.motivo
+                FROM sgetecba.licencias_estudiantes l
+                WHERE l.estudiante_id = ppe.estudiante_id
+                  AND l.activo = TRUE
+                  AND l.eliminado_en IS NULL
+                ORDER BY
+                    CASE
+                        WHEN CURRENT_DATE BETWEEN l.fecha_inicio AND l.fecha_fin THEN 0
+                        WHEN l.fecha_inicio > CURRENT_DATE THEN 1
+                        ELSE 2
+                    END,
+                    l.fecha_inicio DESC,
+                    l.id DESC
+                LIMIT 1
+            ) lic ON TRUE
             WHERE ppe.periodo_academico_id = :pid
             ORDER BY ppe.id, m.id DESC
         """),
@@ -5031,6 +5214,11 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
     con_deuda_count = 0
     abandono_count = 0
     congelados_count = 0
+    licencias_count = 0
+    licencias_vigentes_count = 0
+    licencias_programadas_count = 0
+    licencias_sin_fechas_count = 0
+    saldo_licencias_acum = 0.0
 
     deudores_list = []
     estudiantes_padron: list[dict] = []
@@ -5091,8 +5279,30 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
         es_concluido = (m_saldo <= 0.01) or (plan_est == "COMPLETADO") or (plan_est == "PAGADO")
         es_abandono = estado_est == "ABANDONO" or "ABANDON" in estado_est
         es_congelado = estado_est == "CONGELADO" or "CONGEL" in estado_est
+        es_licencia = estado_est == "LICENCIA" or "LICENC" in estado_est
+        lic_info = (
+            licencia_dict(
+                row.get("licencia_fecha_inicio"),
+                row.get("licencia_fecha_fin"),
+                row.get("licencia_motivo"),
+                int(row["licencia_id"]) if row.get("licencia_id") is not None else None,
+            )
+            if es_licencia
+            else None
+        )
+        cuotas_count = cuotas_adeudadas_map.get(row["plan_id"], 1)
 
-        if es_concluido:
+        if es_licencia:
+            licencias_count += 1
+            saldo_licencias_acum += m_saldo
+            lic_estado = (lic_info or {}).get("licencia_estado") or "SIN_FECHAS"
+            if lic_estado == "VIGENTE":
+                licencias_vigentes_count += 1
+            elif lic_estado == "PROGRAMADA":
+                licencias_programadas_count += 1
+            else:
+                licencias_sin_fechas_count += 1
+        elif es_concluido:
             concluidos_count += 1
         elif es_abandono:
             abandono_count += 1
@@ -5100,7 +5310,8 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
             congelados_count += 1
         else:
             con_deuda_count += 1
-            cuotas_count = cuotas_adeudadas_map.get(row["plan_id"], 1)
+
+        if not es_concluido and not es_abandono and not es_congelado and m_saldo > 0.01:
             deudores_list.append({
                 "plan_id": row["plan_id"],
                 "estudiante_id": row["estudiante_id"],
@@ -5121,11 +5332,19 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 "saldo": m_saldo,
                 "cuotas_adeudadas": cuotas_count,
                 "estado_academico": row["estado_estudiante_nombre"],
+                "estado": "LICENCIA" if es_licencia else "CON_DEUDA",
+                "es_licencia": es_licencia,
+                "licencia_fecha_inicio": (lic_info or {}).get("licencia_fecha_inicio"),
+                "licencia_fecha_fin": (lic_info or {}).get("licencia_fecha_fin"),
+                "licencia_retorno": (lic_info or {}).get("licencia_retorno"),
+                "licencia_motivo": (lic_info or {}).get("licencia_motivo"),
+                "licencia_estado": (lic_info or {}).get("licencia_estado") or ("SIN_FECHAS" if es_licencia else None),
             })
 
-        # Snapshot completo (concluidos, con deuda, abandonos y congelados) para el padrón PDF.
+        # Snapshot completo (concluidos, con deuda, abandonos, congelados y licencias) para el padrón PDF.
         estado_padron = (
-            "CONCLUIDO" if es_concluido
+            "LICENCIA" if es_licencia
+            else "CONCLUIDO" if es_concluido
             else "ABANDONO" if es_abandono
             else "CONGELADO" if es_congelado
             else "CON_DEUDA"
@@ -5151,6 +5370,12 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
             "estado": estado_padron,
             "estado_academico": row["estado_estudiante_nombre"],
             "cuotas_adeudadas": cuotas_adeudadas_map.get(row["plan_id"], 0),
+            "es_licencia": es_licencia,
+            "licencia_fecha_inicio": (lic_info or {}).get("licencia_fecha_inicio"),
+            "licencia_fecha_fin": (lic_info or {}).get("licencia_fecha_fin"),
+            "licencia_retorno": (lic_info or {}).get("licencia_retorno"),
+            "licencia_motivo": (lic_info or {}).get("licencia_motivo"),
+            "licencia_estado": (lic_info or {}).get("licencia_estado") or ("SIN_FECHAS" if es_licencia else None),
         })
 
         # Catálogos de filtros disponibles para la nómina y el padrón.
@@ -5176,13 +5401,16 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 "deudores_count": 0,
                 "abandono_count": 0,
                 "congelado_count": 0,
+                "licencia_count": 0,
                 "porcentaje_cobranza": 0.0,
             }
         carreras_map[c_id]["total_estudiantes"] += 1
         carreras_map[c_id]["total_recaudado"] += m_pagado
         carreras_map[c_id]["total_proyectado"] += m_plan
         carreras_map[c_id]["total_deuda"] += m_saldo
-        if es_concluido:
+        if es_licencia:
+            carreras_map[c_id]["licencia_count"] += 1
+        elif es_concluido:
             carreras_map[c_id]["al_dia_count"] += 1
         elif es_abandono:
             carreras_map[c_id]["abandono_count"] += 1
@@ -5231,9 +5459,12 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
                 "inscritos": 0,
                 "abandonos": 0,
                 "congelados": 0,
+                "licencias": 0,
             }
         distribucion_detallada_map[key_ctg]["total"] += 1
-        if es_abandono:
+        if es_licencia:
+            distribucion_detallada_map[key_ctg]["licencias"] += 1
+        elif es_abandono:
             distribucion_detallada_map[key_ctg]["abandonos"] += 1
         elif es_congelado:
             distribucion_detallada_map[key_ctg]["congelados"] += 1
@@ -5294,6 +5525,11 @@ def _calcular_resumen_gestion_periodo(db: Session, periodo_id: int) -> dict:
             "total_estudiantes_con_deuda": con_deuda_count,
             "total_estudiantes_abandono": abandono_count,
             "total_estudiantes_congelados": congelados_count,
+            "total_estudiantes_licencia": licencias_count,
+            "total_estudiantes_licencia_vigentes": licencias_vigentes_count,
+            "total_estudiantes_licencia_programadas": licencias_programadas_count,
+            "total_estudiantes_licencia_sin_fechas": licencias_sin_fechas_count,
+            "saldo_licencias": round(saldo_licencias_acum, 2),
             "carrera_mayor_ingreso": carrera_mayor,
             "carrera_menor_ingreso": carrera_menor,
         },
@@ -5379,6 +5615,7 @@ def obtener_reporte_cierre_gestion(
     _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
 ) -> dict:
     """Obtiene el reporte consolidado de cierre de gestión: si ya se cerró retorna el snapshot fijo, sino el cálculo en vivo."""
+    sincronizar_licencias(db, commit=True)
     cierre_guardado = db.execute(
         text("""
             SELECT c.*, u.nombre_completo as cerrado_por_nombre
@@ -5423,6 +5660,7 @@ def obtener_reporte_cierre_gestion(
                 "total_estudiantes_con_deuda": int(cierre_guardado["total_estudiantes_con_deuda"] or 0),
                 "total_estudiantes_abandono": int(cierre_guardado["total_estudiantes_abandono"] or 0),
                 "total_estudiantes_congelados": int(cierre_guardado["total_estudiantes_congelados"] or 0),
+                "total_estudiantes_licencia": int(cierre_guardado.get("total_estudiantes_licencia") or 0),
                 "carrera_mayor_ingreso": cierre_guardado["carrera_mayor_ingreso"] or "Ninguna",
                 "carrera_menor_ingreso": cierre_guardado["carrera_menor_ingreso"] or "Ninguna",
             },
@@ -5447,6 +5685,7 @@ def ejecutar_cierre_gestion(
     current_user: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
 ) -> dict:
     """Ejecuta el cierre definitivo de gestión de pagos de un período académico. Acción irreversible."""
+    sincronizar_licencias(db, commit=False)
     # Verificar si ya existe cierre
     existe = db.execute(
         text("SELECT id FROM sgetecba.cierres_gestion_caja WHERE periodo_academico_id = :pid"),
@@ -5470,6 +5709,7 @@ def ejecutar_cierre_gestion(
                 total_ingresos_recaudados, total_proyectado, total_deuda_pendiente,
                 porcentaje_cobranza, total_estudiantes_concluidos, total_estudiantes_con_deuda,
                 total_estudiantes_abandono, total_estudiantes_congelados,
+                total_estudiantes_licencia,
                 carrera_mayor_ingreso, carrera_menor_ingreso,
                 resumen_carreras, resumen_turnos, resumen_grupos, deudores_snapshot,
                 observacion, creado_en, actualizado_en
@@ -5478,6 +5718,7 @@ def ejecutar_cierre_gestion(
                 :ingresos, :proyectado, :deuda,
                 :pct, :concluidos, :con_deuda,
                 :abandono, :congelados,
+                :licencias,
                 :c_mayor, :c_menor,
                 CAST(:r_carreras AS jsonb), CAST(:r_turnos AS jsonb), CAST(:r_grupos AS jsonb), CAST(:deudores AS jsonb),
                 :obs, NOW(), NOW()
@@ -5494,6 +5735,7 @@ def ejecutar_cierre_gestion(
             "con_deuda": rg["total_estudiantes_con_deuda"],
             "abandono": rg["total_estudiantes_abandono"],
             "congelados": rg["total_estudiantes_congelados"],
+            "licencias": rg.get("total_estudiantes_licencia", 0),
             "c_mayor": rg["carrera_mayor_ingreso"],
             "c_menor": rg["carrera_menor_ingreso"],
             "r_carreras": json.dumps(resumen["resumen_carreras"], ensure_ascii=False),
@@ -5611,6 +5853,7 @@ def descargar_informe_consolidado_cierre_pdf(
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ):
     """Genera un único PDF consolidado con gráfica y desglose por período y por carrera."""
+    sincronizar_licencias(db, commit=True)
     ids = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
     if not ids:
         raise HTTPException(status_code=400, detail="Debe seleccionar al menos un período.")
@@ -5833,6 +6076,7 @@ def exportar_padron_estudiantes_consolidado_pdf(
 ) -> Response:
     """Padrón consolidado de todos los estudiantes (todos los estados) de uno o varios períodos,
     con filtros por carrera, año/semestre, turno y grupo, y totales por sección."""
+    sincronizar_licencias(db, commit=True)
     ids = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
     if not ids:
         raise HTTPException(status_code=400, detail="Debe seleccionar al menos un período.")
@@ -5902,6 +6146,113 @@ def exportar_padron_estudiantes_consolidado_pdf(
     )
 
 
+class DeudaHistoricaItemIn(BaseModel):
+    ci: str
+    nombre_completo: Optional[str] = "—"
+    carrera: Optional[str] = "—"
+    gestion: Optional[str] = "—"
+    estado_academico: Optional[str] = "INSCRITO"
+    observacion: Optional[str] = ""
+    monto_total: float
+
+
+class DeudaHistoricaImportIn(BaseModel):
+    items: list[DeudaHistoricaItemIn]
+
+
+class DeudaHistoricaPagoIn(BaseModel):
+    monto: float = Field(..., gt=0)
+
+
+@router.get("/deudas-historicas")
+def listar_deudas_historicas(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    rows = db.execute(
+        text("""
+            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
+                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
+            FROM sgetecba.deudas_historicas
+            ORDER BY id DESC
+        """)
+    ).mappings().all()
+    return {"items": [dict(r) for r in rows]}
+
+
+@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
+def importar_deudas_historicas(
+    payload: DeudaHistoricaImportIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    insertados = 0
+    for it in payload.items:
+        ci_clean = str(it.ci or "").strip()
+        if not ci_clean:
+            continue
+        est = db.execute(
+            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
+            {"ci": ci_clean},
+        ).mappings().first()
+        est_id = est["id"] if est else None
+        nombre = (it.nombre_completo or "").strip()
+        if (not nombre or nombre == "—") and est:
+            nombre = est["nombre_completo"]
+        monto = float(it.monto_total or 0)
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.deudas_historicas
+                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
+                VALUES
+                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
+            """),
+            {
+                "eid": est_id,
+                "ci": ci_clean,
+                "nombre": nombre or "—",
+                "carrera": (it.carrera or "—").strip(),
+                "gestion": (it.gestion or "—").strip(),
+                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
+                "obs": (it.observacion or "").strip(),
+                "monto": monto,
+            },
+        )
+        insertados += 1
+    db.commit()
+    return {"ok": True, "insertados": insertados}
+
+
+@router.post("/deudas-historicas/{deuda_id}/pagar")
+def pagar_deuda_historica(
+    deuda_id: int,
+    payload: DeudaHistoricaPagoIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    row = db.execute(
+        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
+        {"id": deuda_id},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
+    saldo_actual = float(row["saldo"] or 0)
+    pago = min(float(payload.monto), saldo_actual)
+    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
+    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
+    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
+    db.execute(
+        text("""
+            UPDATE sgetecba.deudas_historicas
+            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
+            WHERE id = :id
+        """),
+        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
+    )
+    db.commit()
+    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
+
+
 @router.get("/cierres-gestion/{periodo_id}/informe-ejecutivo-pdf")
 def exportar_informe_ejecutivo_cierre_pdf(
     periodo_id: int,
@@ -5909,6 +6260,7 @@ def exportar_informe_ejecutivo_cierre_pdf(
     _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
 ) -> Response:
     """PDF Nº 1 — Informe Ejecutivo de Cierre con gráficos por carrera."""
+    sincronizar_licencias(db, commit=True)
     datos = _calcular_resumen_gestion_periodo(db, periodo_id)
     rg = datos["resumen_general"]
 
@@ -5923,6 +6275,7 @@ def exportar_informe_ejecutivo_cierre_pdf(
             "becados": 0,
             "abandonos": int(c.get("abandono_count", 0)),
             "congelados": int(c.get("congelado_count", 0)),
+            "licencias": int(c.get("licencia_count", 0)),
             "total_plan": float(c.get("total_proyectado", 0)),
             "total_pagado": float(c.get("total_recaudado", 0)),
             "total_beca": 0.0,
@@ -5942,6 +6295,7 @@ def exportar_informe_ejecutivo_cierre_pdf(
             "total_inscriptos": total_inscriptos,
             "total_abandonos": int(rg.get("total_estudiantes_abandono", 0)),
             "total_congelados": int(rg.get("total_estudiantes_congelados", 0)),
+            "total_licencias": int(rg.get("total_estudiantes_licencia", 0)),
             "total_becados": int(rg.get("total_becados", 0)),
             "total_proyectado": float(rg.get("total_proyectado", 0)),
             "total_ingresos_recaudados": float(rg.get("total_ingresos_recaudados", 0)),
@@ -5962,6 +6316,113 @@ def exportar_informe_ejecutivo_cierre_pdf(
     )
 
 
+class DeudaHistoricaItemIn(BaseModel):
+    ci: str
+    nombre_completo: Optional[str] = "—"
+    carrera: Optional[str] = "—"
+    gestion: Optional[str] = "—"
+    estado_academico: Optional[str] = "INSCRITO"
+    observacion: Optional[str] = ""
+    monto_total: float
+
+
+class DeudaHistoricaImportIn(BaseModel):
+    items: list[DeudaHistoricaItemIn]
+
+
+class DeudaHistoricaPagoIn(BaseModel):
+    monto: float = Field(..., gt=0)
+
+
+@router.get("/deudas-historicas")
+def listar_deudas_historicas(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    rows = db.execute(
+        text("""
+            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
+                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
+            FROM sgetecba.deudas_historicas
+            ORDER BY id DESC
+        """)
+    ).mappings().all()
+    return {"items": [dict(r) for r in rows]}
+
+
+@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
+def importar_deudas_historicas(
+    payload: DeudaHistoricaImportIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    insertados = 0
+    for it in payload.items:
+        ci_clean = str(it.ci or "").strip()
+        if not ci_clean:
+            continue
+        est = db.execute(
+            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
+            {"ci": ci_clean},
+        ).mappings().first()
+        est_id = est["id"] if est else None
+        nombre = (it.nombre_completo or "").strip()
+        if (not nombre or nombre == "—") and est:
+            nombre = est["nombre_completo"]
+        monto = float(it.monto_total or 0)
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.deudas_historicas
+                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
+                VALUES
+                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
+            """),
+            {
+                "eid": est_id,
+                "ci": ci_clean,
+                "nombre": nombre or "—",
+                "carrera": (it.carrera or "—").strip(),
+                "gestion": (it.gestion or "—").strip(),
+                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
+                "obs": (it.observacion or "").strip(),
+                "monto": monto,
+            },
+        )
+        insertados += 1
+    db.commit()
+    return {"ok": True, "insertados": insertados}
+
+
+@router.post("/deudas-historicas/{deuda_id}/pagar")
+def pagar_deuda_historica(
+    deuda_id: int,
+    payload: DeudaHistoricaPagoIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    row = db.execute(
+        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
+        {"id": deuda_id},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
+    saldo_actual = float(row["saldo"] or 0)
+    pago = min(float(payload.monto), saldo_actual)
+    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
+    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
+    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
+    db.execute(
+        text("""
+            UPDATE sgetecba.deudas_historicas
+            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
+            WHERE id = :id
+        """),
+        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
+    )
+    db.commit()
+    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
+
+
 @router.get("/cierres-gestion/{periodo_id}/padron-deudores-pdf")
 def exportar_padron_deudores_pdf(
     periodo_id: int,
@@ -5969,6 +6430,7 @@ def exportar_padron_deudores_pdf(
     _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
 ) -> Response:
     """PDF Nº 2 — Padrón de deudores agrupado por carrera / turno / grupo."""
+    sincronizar_licencias(db, commit=True)
     datos = _calcular_resumen_gestion_periodo(db, periodo_id)
     rg = datos["resumen_general"]
 
@@ -5983,6 +6445,12 @@ def exportar_padron_deudores_pdf(
             "turno_nombre": d.get("turno_nombre", "—"),
             "grupo_nombre": d.get("grupo_codigo") or "Sin Grupo",
             "condicion": d.get("estado_academico", "REGULAR"),
+            "es_licencia": bool(d.get("es_licencia")),
+            "licencia_fecha_inicio": d.get("licencia_fecha_inicio"),
+            "licencia_fecha_fin": d.get("licencia_fecha_fin"),
+            "licencia_retorno": d.get("licencia_retorno"),
+            "licencia_estado": d.get("licencia_estado"),
+            "licencia_motivo": d.get("licencia_motivo"),
             "total_plan": float(d.get("total_plan", 0)),
             "total_pagado": float(d.get("total_pagado", 0)),
             "total_beca": float(d.get("total_beca", 0)),
@@ -6001,6 +6469,7 @@ def exportar_padron_deudores_pdf(
             "total_inscriptos": total_inscriptos,
             "total_abandonos": int(rg.get("total_estudiantes_abandono", 0)),
             "total_congelados": int(rg.get("total_estudiantes_congelados", 0)),
+            "total_licencias": int(rg.get("total_estudiantes_licencia", 0)),
         },
         "deudores": deudores_pdf,
     }
@@ -6012,6 +6481,113 @@ def exportar_padron_deudores_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class DeudaHistoricaItemIn(BaseModel):
+    ci: str
+    nombre_completo: Optional[str] = "—"
+    carrera: Optional[str] = "—"
+    gestion: Optional[str] = "—"
+    estado_academico: Optional[str] = "INSCRITO"
+    observacion: Optional[str] = ""
+    monto_total: float
+
+
+class DeudaHistoricaImportIn(BaseModel):
+    items: list[DeudaHistoricaItemIn]
+
+
+class DeudaHistoricaPagoIn(BaseModel):
+    monto: float = Field(..., gt=0)
+
+
+@router.get("/deudas-historicas")
+def listar_deudas_historicas(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    rows = db.execute(
+        text("""
+            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
+                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
+            FROM sgetecba.deudas_historicas
+            ORDER BY id DESC
+        """)
+    ).mappings().all()
+    return {"items": [dict(r) for r in rows]}
+
+
+@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
+def importar_deudas_historicas(
+    payload: DeudaHistoricaImportIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    insertados = 0
+    for it in payload.items:
+        ci_clean = str(it.ci or "").strip()
+        if not ci_clean:
+            continue
+        est = db.execute(
+            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
+            {"ci": ci_clean},
+        ).mappings().first()
+        est_id = est["id"] if est else None
+        nombre = (it.nombre_completo or "").strip()
+        if (not nombre or nombre == "—") and est:
+            nombre = est["nombre_completo"]
+        monto = float(it.monto_total or 0)
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.deudas_historicas
+                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
+                VALUES
+                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
+            """),
+            {
+                "eid": est_id,
+                "ci": ci_clean,
+                "nombre": nombre or "—",
+                "carrera": (it.carrera or "—").strip(),
+                "gestion": (it.gestion or "—").strip(),
+                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
+                "obs": (it.observacion or "").strip(),
+                "monto": monto,
+            },
+        )
+        insertados += 1
+    db.commit()
+    return {"ok": True, "insertados": insertados}
+
+
+@router.post("/deudas-historicas/{deuda_id}/pagar")
+def pagar_deuda_historica(
+    deuda_id: int,
+    payload: DeudaHistoricaPagoIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    row = db.execute(
+        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
+        {"id": deuda_id},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
+    saldo_actual = float(row["saldo"] or 0)
+    pago = min(float(payload.monto), saldo_actual)
+    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
+    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
+    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
+    db.execute(
+        text("""
+            UPDATE sgetecba.deudas_historicas
+            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
+            WHERE id = :id
+        """),
+        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
+    )
+    db.commit()
+    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -6255,4 +6831,111 @@ def exportar_mis_reportes_cajera_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class DeudaHistoricaItemIn(BaseModel):
+    ci: str
+    nombre_completo: Optional[str] = "—"
+    carrera: Optional[str] = "—"
+    gestion: Optional[str] = "—"
+    estado_academico: Optional[str] = "INSCRITO"
+    observacion: Optional[str] = ""
+    monto_total: float
+
+
+class DeudaHistoricaImportIn(BaseModel):
+    items: list[DeudaHistoricaItemIn]
+
+
+class DeudaHistoricaPagoIn(BaseModel):
+    monto: float = Field(..., gt=0)
+
+
+@router.get("/deudas-historicas")
+def listar_deudas_historicas(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    rows = db.execute(
+        text("""
+            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
+                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
+            FROM sgetecba.deudas_historicas
+            ORDER BY id DESC
+        """)
+    ).mappings().all()
+    return {"items": [dict(r) for r in rows]}
+
+
+@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
+def importar_deudas_historicas(
+    payload: DeudaHistoricaImportIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    insertados = 0
+    for it in payload.items:
+        ci_clean = str(it.ci or "").strip()
+        if not ci_clean:
+            continue
+        est = db.execute(
+            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
+            {"ci": ci_clean},
+        ).mappings().first()
+        est_id = est["id"] if est else None
+        nombre = (it.nombre_completo or "").strip()
+        if (not nombre or nombre == "—") and est:
+            nombre = est["nombre_completo"]
+        monto = float(it.monto_total or 0)
+        db.execute(
+            text("""
+                INSERT INTO sgetecba.deudas_historicas
+                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
+                VALUES
+                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
+            """),
+            {
+                "eid": est_id,
+                "ci": ci_clean,
+                "nombre": nombre or "—",
+                "carrera": (it.carrera or "—").strip(),
+                "gestion": (it.gestion or "—").strip(),
+                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
+                "obs": (it.observacion or "").strip(),
+                "monto": monto,
+            },
+        )
+        insertados += 1
+    db.commit()
+    return {"ok": True, "insertados": insertados}
+
+
+@router.post("/deudas-historicas/{deuda_id}/pagar")
+def pagar_deuda_historica(
+    deuda_id: int,
+    payload: DeudaHistoricaPagoIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    row = db.execute(
+        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
+        {"id": deuda_id},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
+    saldo_actual = float(row["saldo"] or 0)
+    pago = min(float(payload.monto), saldo_actual)
+    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
+    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
+    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
+    db.execute(
+        text("""
+            UPDATE sgetecba.deudas_historicas
+            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
+            WHERE id = :id
+        """),
+        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
+    )
+    db.commit()
+    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
 

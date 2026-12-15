@@ -21,6 +21,7 @@ from app.crud.sesiones_crud import (
     list_licencias,
     list_sesiones,
     obtener_o_crear_sesion_hoy,
+    update_licencia,
     update_sesion,
 )
 from app.schemas.sesiones import (
@@ -29,6 +30,7 @@ from app.schemas.sesiones import (
     GuardarAsistenciaDocentePayload,
     LicenciaCreate,
     LicenciaRead,
+    LicenciaUpdate,
     SesionCreate,
     SesionRead,
     SesionUpdate,
@@ -103,7 +105,36 @@ def registrar_licencia(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="La fecha de fin no puede ser anterior a la fecha de inicio.",
         )
+    if data.actualizar_estado and data.fecha_fin < date.today():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No se puede aplicar una licencia temporal cuya fecha de fin ya pasó.",
+        )
     return create_licencia(db=db, data=data, user_id=current_user["user_id"])
+
+
+@router.patch("/licencias/{licencia_id}", response_model=LicenciaRead)
+def actualizar_licencia(
+    licencia_id: int,
+    data: LicenciaUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> LicenciaRead:
+    """Actualiza las fechas o el motivo de una licencia temporal existente."""
+    if data.fecha_fin < data.fecha_inicio:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La fecha de fin no puede ser anterior a la fecha de inicio.",
+        )
+    if data.fecha_fin < date.today():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La fecha de fin no puede ser anterior a hoy.",
+        )
+    licencia = update_licencia(db=db, licencia_id=licencia_id, data=data)
+    if not licencia:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Licencia no encontrada.")
+    return licencia
 
 
 @router.delete("/licencias/{licencia_id}", status_code=status.HTTP_204_NO_CONTENT)

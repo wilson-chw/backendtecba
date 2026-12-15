@@ -201,6 +201,7 @@ def generar_informe_ejecutivo_cierre_pdf(datos: Dict[str, Any]) -> bytes:
     t_ins    = int(resumen.get("total_inscriptos", resumen.get("inscritos", 0)))
     t_aba    = int(resumen.get("total_abandonos", resumen.get("abandonos", 0)))
     t_con    = int(resumen.get("total_congelados", resumen.get("congelados", 0)))
+    t_lic    = int(resumen.get("total_licencias", resumen.get("licencias", 0)))
     t_bec    = int(resumen.get("total_becados", resumen.get("becados", 0)))
     retencion_pct = round(t_ins / t_est * 100, 1) if t_est > 0 else 0.0
 
@@ -248,6 +249,12 @@ def generar_informe_ejecutivo_cierre_pdf(datos: Dict[str, Any]) -> bytes:
             Paragraph(f"<font color='#d97706'><b>{t_con}</b></font>", _st("PC", parent=st_td_c, fontName="Helvetica-Bold", textColor=AMBAR)),
             Paragraph(f"<b>{t_con/t_est*100:.1f}%</b>" if t_est > 0 else "0.0%", st_td_c),
             Paragraph("Matrícula en pausa formal; cuotas futuras no exigibles para arqueo", st_td),
+        ],
+        [
+            Paragraph("<b>Licencia Temporal</b>", st_td),
+            Paragraph(f"<font color='#7c3aed'><b>{t_lic}</b></font>", _st("PL", parent=st_td_c, fontName="Helvetica-Bold", textColor=VIOLETA)),
+            Paragraph(f"<b>{t_lic/t_est*100:.1f}%</b>" if t_est > 0 else "0.0%", st_td_c),
+            Paragraph("Permiso temporal con fecha de retorno; no genera mora mientras esté vigente", st_td),
         ],
         [
             Paragraph("<b>TOTAL POBLACIÓN EVALUADA</b>", _st("TP1", fontName="Helvetica-Bold", fontSize=6.8, leading=8.5, textColor=BLANCO)),
