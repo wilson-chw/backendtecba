@@ -70,6 +70,9 @@ class AlumnoParaSesionRead(BaseModel):
     detalle_id: int | None = None
     tiene_licencia: bool = False
     licencia_motivo: str | None = None
+    observacion: str | None = None
+    estado_estudiante_codigo: str | None = None
+    estado_estudiante_nombre: str | None = None
     modificado_por_asistente: bool = False
     estado_original_docente_id: int | None = None
     estado_original_docente: str | None = None

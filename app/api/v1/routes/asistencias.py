@@ -371,18 +371,6 @@ def registrar_asistencia(
         )
 
 
-@router.get("/{asistencia_id}", response_model=AsistenciaDetailRead)
-def get_asistencia(
-    asistencia_id: int,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
-) -> AsistenciaDetailRead:
-    asistencia = get_asistencia_by_id(db=db, asistencia_id=asistencia_id)
-    if not asistencia:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asistencia no encontrada.")
-    return asistencia
-
-
 @router.get("/reporte-riesgo")
 def reporte_riesgo_por_carrera(
     periodo_academico_id: Optional[int] = Query(None),
@@ -511,6 +499,18 @@ def reporte_riesgo_por_carrera(
         "por_carrera": por_carrera,
         "estudiantes_riesgo": estudiantes_riesgo,
     }
+
+
+@router.get("/{asistencia_id}", response_model=AsistenciaDetailRead)
+def get_asistencia(
+    asistencia_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> AsistenciaDetailRead:
+    asistencia = get_asistencia_by_id(db=db, asistencia_id=asistencia_id)
+    if not asistencia:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asistencia no encontrada.")
+    return asistencia
 
 
 @router.put("/{asistencia_id}", response_model=Any)

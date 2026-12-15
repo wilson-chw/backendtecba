@@ -238,15 +238,20 @@ def get_alumnos_para_sesion(db: Session, sesion_id: int) -> list[AlumnoParaSesio
             da.id               AS detalle_id,
             da.estado_asistencia_id,
             ea.nombre           AS estado_asistencia,
+            da.observacion,
             CASE WHEN da.id IS NOT NULL THEN TRUE ELSE FALSE END AS ya_tiene_detalle,
             CASE WHEN lic.id IS NOT NULL THEN TRUE ELSE FALSE END AS tiene_licencia,
             lic.motivo          AS licencia_motivo,
             COALESCE(da.modificado_por_asistente, false) AS modificado_por_asistente,
             da.estado_original_docente_id,
-            ea_orig.nombre      AS estado_original_docente
+            ea_orig.nombre      AS estado_original_docente,
+            ee.codigo           AS estado_estudiante_codigo,
+            ee.nombre           AS estado_estudiante_nombre
         FROM sgetecba.inscripciones i
         JOIN sgetecba.estudiantes e
             ON e.id = i.estudiante_id
+        LEFT JOIN sgetecba.estados_estudiante ee
+            ON ee.id = e.estado_estudiante_id
         JOIN sgetecba.sesiones_asistencia sa
             ON sa.oferta_asignatura_id = i.oferta_asignatura_id
            AND sa.eliminado_en IS NULL
@@ -293,6 +298,9 @@ def get_alumnos_para_sesion(db: Session, sesion_id: int) -> list[AlumnoParaSesio
                 detalle_id=r.get("detalle_id"),
                 tiene_licencia=tiene_lic,
                 licencia_motivo=r.get("licencia_motivo"),
+                observacion=r.get("observacion"),
+                estado_estudiante_codigo=r.get("estado_estudiante_codigo"),
+                estado_estudiante_nombre=r.get("estado_estudiante_nombre"),
                 modificado_por_asistente=bool(r.get("modificado_por_asistente")),
                 estado_original_docente_id=r.get("estado_original_docente_id"),
                 estado_original_docente=r.get("estado_original_docente"),

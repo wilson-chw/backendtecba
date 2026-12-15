@@ -2674,7 +2674,7 @@ def get_beca_activa(
         ORDER BY be.creado_en DESC LIMIT 1
     """), {"eid": estudiante_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sin beca activa.")
+        return None
     return dict(row)
 
 
