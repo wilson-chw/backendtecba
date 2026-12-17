@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import get_current_user, require_roles
-from app.core.roles import DOCENTE_ONLY_ROLES
+from app.core.roles import ACADEMIC_READ_ROLES, DOCENTE_ONLY_ROLES
 from pydantic import BaseModel
 from app.services.planilla_pdf import generar_planilla_asistencia_oferta
 
@@ -69,7 +69,7 @@ def descargar_planilla_asistencia_oferta(
     oferta_id: int,
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*DOCENTE_ONLY_ROLES)),
+    _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES, *DOCENTE_ONLY_ROLES)),
 ):
     try:
         pdf_bytes = generar_planilla_asistencia_oferta(db, oferta_id=oferta_id)

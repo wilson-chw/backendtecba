@@ -19,11 +19,25 @@ from app.schemas.dashboard import (
 )
 
 
-def get_dashboard_resumen(db: Session) -> DashboardResumen:
+def get_dashboard_resumen(db: Session, periodos_ids: list[int] | None = None) -> DashboardResumen:
+    has_periodos = bool(periodos_ids)
+    params_p = {"pids": periodos_ids} if has_periodos else {}
 
-    total_estudiantes = db.execute(
-        text("SELECT COUNT(*) FROM sgetecba.estudiantes WHERE eliminado_en IS NULL")
-    ).scalar() or 0
+    if has_periodos:
+        total_estudiantes = db.execute(
+            text("""
+                SELECT COUNT(DISTINCT i.estudiante_id)
+                FROM sgetecba.inscripciones i
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id AND oa.eliminado_en IS NULL
+                JOIN sgetecba.estudiantes e ON e.id = i.estudiante_id AND e.eliminado_en IS NULL
+                WHERE i.eliminado_en IS NULL AND oa.periodo_academico_id = ANY(:pids)
+            """),
+            params_p,
+        ).scalar() or 0
+    else:
+        total_estudiantes = db.execute(
+            text("SELECT COUNT(*) FROM sgetecba.estudiantes WHERE eliminado_en IS NULL")
+        ).scalar() or 0
 
     total_estudiantes_activos = db.execute(
         text("SELECT COUNT(*) FROM sgetecba.estudiantes WHERE activo = true AND eliminado_en IS NULL")
@@ -37,13 +51,34 @@ def get_dashboard_resumen(db: Session) -> DashboardResumen:
         text("SELECT COUNT(*) FROM sgetecba.asignaturas WHERE eliminado_en IS NULL")
     ).scalar() or 0
 
-    total_matriculaciones = db.execute(
-        text("SELECT COUNT(*) FROM sgetecba.inscripciones WHERE eliminado_en IS NULL")
-    ).scalar() or 0
+    if has_periodos:
+        total_matriculaciones = db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM sgetecba.inscripciones i
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id AND oa.eliminado_en IS NULL
+                WHERE i.eliminado_en IS NULL AND oa.periodo_academico_id = ANY(:pids)
+            """),
+            params_p,
+        ).scalar() or 0
+        total_asistencias = db.execute(
+            text("""
+                SELECT COUNT(da.id)
+                FROM sgetecba.detalle_asistencia da
+                JOIN sgetecba.sesiones_asistencia sa ON sa.id = da.sesion_asistencia_id AND sa.eliminado_en IS NULL
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id AND oa.eliminado_en IS NULL
+                WHERE da.eliminado_en IS NULL AND oa.periodo_academico_id = ANY(:pids)
+            """),
+            params_p,
+        ).scalar() or 0
+    else:
+        total_matriculaciones = db.execute(
+            text("SELECT COUNT(*) FROM sgetecba.inscripciones WHERE eliminado_en IS NULL")
+        ).scalar() or 0
 
-    total_asistencias = db.execute(
-        text("SELECT COUNT(*) FROM sgetecba.detalle_asistencia WHERE eliminado_en IS NULL")
-    ).scalar() or 0
+        total_asistencias = db.execute(
+            text("SELECT COUNT(*) FROM sgetecba.detalle_asistencia WHERE eliminado_en IS NULL")
+        ).scalar() or 0
 
     total_matriculas = db.execute(
         text("SELECT COUNT(*) FROM sgetecba.matriculaciones WHERE eliminado_en IS NULL")
@@ -164,28 +199,51 @@ def get_dashboard_resumen(db: Session) -> DashboardResumen:
 
     # Inscriptos reales: se calculan desde las inscripciones vigentes (matriculación
     # actual), no desde estudiante_carreras, que conserva asignaciones históricas.
-    estudiantes_por_carrera_rows = db.execute(text("""
-        SELECT c.nombre, COUNT(DISTINCT i.estudiante_id) AS total
-        FROM sgetecba.carreras c
-        JOIN sgetecba.ofertas_asignaturas oa ON oa.carrera_id = c.id
-            AND oa.eliminado_en IS NULL
-        JOIN sgetecba.inscripciones i ON i.oferta_asignatura_id = oa.id
-            AND i.eliminado_en IS NULL
-        JOIN sgetecba.estudiantes es ON es.id = i.estudiante_id
-            AND es.eliminado_en IS NULL
-        WHERE c.eliminado_en IS NULL
-        GROUP BY c.id, c.nombre
-        ORDER BY c.nombre
-    """)).all()
+    estudiantes_por_carrera_rows = db.execute(
+        text(f"""
+            SELECT c.nombre, COUNT(DISTINCT i.estudiante_id) AS total
+            FROM sgetecba.carreras c
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.carrera_id = c.id
+                AND oa.eliminado_en IS NULL
+                {"AND oa.periodo_academico_id = ANY(:pids)" if has_periodos else ""}
+            JOIN sgetecba.inscripciones i ON i.oferta_asignatura_id = oa.id
+                AND i.eliminado_en IS NULL
+            JOIN sgetecba.estudiantes es ON es.id = i.estudiante_id
+                AND es.eliminado_en IS NULL
+            WHERE c.eliminado_en IS NULL
+            GROUP BY c.id, c.nombre
+            ORDER BY c.nombre
+        """),
+        params_p,
+    ).all()
 
-    asistencias_por_estado_rows = db.execute(text("""
-        SELECT ea.nombre, COUNT(da.id)
-        FROM sgetecba.estados_asistencia ea
-        LEFT JOIN sgetecba.detalle_asistencia da ON da.estado_asistencia_id = ea.id
-            AND da.eliminado_en IS NULL
-        GROUP BY ea.id, ea.nombre
-        ORDER BY ea.nombre
-    """)).all()
+    if has_periodos:
+        asistencias_por_estado_rows = db.execute(
+            text("""
+                SELECT ea.nombre, COUNT(da.id)
+                FROM sgetecba.estados_asistencia ea
+                LEFT JOIN sgetecba.detalle_asistencia da ON da.estado_asistencia_id = ea.id
+                    AND da.eliminado_en IS NULL
+                    AND da.sesion_asistencia_id IN (
+                        SELECT sa.id
+                        FROM sgetecba.sesiones_asistencia sa
+                        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id AND oa.eliminado_en IS NULL
+                        WHERE sa.eliminado_en IS NULL AND oa.periodo_academico_id = ANY(:pids)
+                    )
+                GROUP BY ea.id, ea.nombre
+                ORDER BY ea.nombre
+            """),
+            params_p,
+        ).all()
+    else:
+        asistencias_por_estado_rows = db.execute(text("""
+            SELECT ea.nombre, COUNT(da.id)
+            FROM sgetecba.estados_asistencia ea
+            LEFT JOIN sgetecba.detalle_asistencia da ON da.estado_asistencia_id = ea.id
+                AND da.eliminado_en IS NULL
+            GROUP BY ea.id, ea.nombre
+            ORDER BY ea.nombre
+        """)).all()
 
     matriculaciones_por_carrera_rows = db.execute(text("""
         SELECT

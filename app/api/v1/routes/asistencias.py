@@ -316,18 +316,19 @@ def get_asistencias(
                 da.estado_asistencia_id,
                 ea.nombre                               AS estado_asistencia,
                 da.observacion,
-                NULL::text                              AS estado_estudiante
+                ee.nombre                               AS estado_estudiante
             FROM sgetecba.detalle_asistencia da
             JOIN sgetecba.sesiones_asistencia sa ON sa.id = da.sesion_asistencia_id
                 AND sa.eliminado_en IS NULL
             JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id
                 AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
             JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
                 AND oa.eliminado_en IS NULL
             JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
             LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
             WHERE {where}
-            ORDER BY sa.fecha_clase DESC, da.id DESC
+            ORDER BY sa.fecha_clase DESC, e.nombre_completo ASC
             OFFSET :offset LIMIT :limit
         """),
         {**params, "offset": (page - 1) * page_size, "limit": page_size},
@@ -374,6 +375,7 @@ def registrar_asistencia(
 @router.get("/reporte-riesgo")
 def reporte_riesgo_por_carrera(
     periodo_academico_id: Optional[int] = Query(None),
+    periodo_ids: Optional[str] = Query(None, description="IDs de períodos académicos separados por coma"),
     carrera_ids: Optional[str] = Query(None, description="IDs de carreras separados por coma"),
     fecha_inicio: Optional[date] = Query(None),
     fecha_fin: Optional[date] = Query(None),
@@ -385,7 +387,12 @@ def reporte_riesgo_por_carrera(
     filtros = ["sa.eliminado_en IS NULL", "sa.estado_sesion != 'CANCELADA'", "oa.eliminado_en IS NULL"]
     params: dict = {"min_faltas": min_faltas}
 
-    if periodo_academico_id:
+    if periodo_ids:
+        pids_parsed = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
+        if pids_parsed:
+            filtros.append("oa.periodo_academico_id = ANY(:periodo_ids)")
+            params["periodo_ids"] = pids_parsed
+    elif periodo_academico_id:
         filtros.append("oa.periodo_academico_id = :periodo_id")
         params["periodo_id"] = periodo_academico_id
 

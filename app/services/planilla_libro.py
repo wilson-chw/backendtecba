@@ -1,17 +1,21 @@
 import io
 from datetime import date
+from pathlib import Path
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle, PageBreak
+from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle, PageBreak
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.services.pdf_utils import (
     NARANJA, NARANJA_OSCURO, encabezado_institucional, caja_resumen,
 )
+
+NEGRO = colors.HexColor("#111827")
+NEGRO_SUAVE = colors.HexColor("#1E293B")
 
 GRIS_FILA  = colors.HexColor("#f8fafc")
 GRIS_BORDE = colors.HexColor("#cbd5e0")
@@ -49,10 +53,48 @@ def _encabezado(info: dict) -> list:
         ("Año / Nivel",     info.get("nivel", "—")),
         ("Total inscritos", str(info.get("total_alumnos", 0))),
     ]
-    return (
-        encabezado_institucional(pw, "LISTA DE ASISTENCIA")
-        + caja_resumen(campos, pw)
+    logo_path = Path(__file__).resolve().parents[3] / "fronttecba" / "src" / "img" / "LogoTecbaPdf.png"
+    logo_flowable: object = ""
+    if logo_path.exists():
+        logo_flowable = Image(str(logo_path), width=3.2 * cm, height=1.1 * cm, kind="proportional")
+
+    cab_inst = Table(
+        [
+            [
+                logo_flowable,
+                Paragraph(
+                    "<b>SGETECBA</b><br/><font size=8 color='#475569'>Sistema de Gestión Estudiantil TECBA</font>",
+                    ParagraphStyle("cab_titulo_l", fontName="Helvetica-Bold", fontSize=12, textColor=NEGRO, leading=14),
+                ),
+                Paragraph(
+                    f"<font size=8 color='#475569'>Generado:<br/>{date.today().strftime('%d/%m/%Y')}</font>",
+                    ParagraphStyle("cab_fecha_l", fontName="Helvetica", fontSize=8, alignment=2, textColor=colors.HexColor("#475569")),
+                ),
+            ],
+            [
+                Paragraph(
+                    "LISTA DE ASISTENCIA",
+                    ParagraphStyle("cab_banda_l", fontName="Helvetica-Bold", fontSize=10, alignment=1, textColor=colors.white),
+                ),
+                "",
+                "",
+            ],
+        ],
+        colWidths=[3.6 * cm, pw - 6.6 * cm, 3.0 * cm],
     )
+    cab_inst.setStyle(TableStyle([
+        ("SPAN", (0, 1), (-1, 1)),
+        ("BOX", (0, 0), (-1, 0), 1.0, NEGRO),
+        ("BACKGROUND", (0, 1), (-1, 1), NEGRO),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, 0), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ("TOPPADDING", (0, 1), (-1, 1), 5),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    return [cab_inst, Spacer(1, 0.25 * cm)] + caja_resumen(campos, pw)
 
 
 def _tabla_asistencia(alumnos, sesiones, desde, hasta, con_datos,
@@ -106,14 +148,14 @@ def _tabla_asistencia(alumnos, sesiones, desde, hasta, con_datos,
 
     estilos = [
         # encabezado fila 1 (fechas)
-        ("BACKGROUND",    (0,0), (-1,0),  NARANJA),
+        ("BACKGROUND",    (0,0), (-1,0),  NEGRO),
         ("TEXTCOLOR",     (0,0), (-1,0),  BLANCO),
         ("FONTNAME",      (0,0), (-1,0),  "Helvetica-Bold"),
         ("FONTSIZE",      (0,0), (-1,0),  7),
         ("ALIGN",         (0,0), (-1,0),  "CENTER"),
         ("VALIGN",        (0,0), (-1,0),  "MIDDLE"),
         # encabezado fila 2 (inicial día)
-        ("BACKGROUND",    (0,1), (-1,1),  NARANJA_OSCURO),
+        ("BACKGROUND",    (0,1), (-1,1),  NEGRO_SUAVE),
         ("TEXTCOLOR",     (0,1), (-1,1),  BLANCO),
         ("FONTNAME",      (0,1), (-1,1),  "Helvetica"),
         ("FONTSIZE",      (0,1), (-1,1),  6),
@@ -131,7 +173,7 @@ def _tabla_asistencia(alumnos, sesiones, desde, hasta, con_datos,
         ("FONTNAME",      (COL_F,2), (-2,-1), "Helvetica-Bold"),
         # grid
         ("GRID",          (0,0), (-1,-1), 0.3, GRIS_BORDE),
-        ("LINEBELOW",     (0,1), (-1,1),  1.0, NARANJA),
+        ("LINEBELOW",     (0,1), (-1,1),  1.0, NEGRO),
         # padding
         ("TOPPADDING",    (0,0), (-1,-1), 3),
         ("BOTTOMPADDING", (0,0), (-1,-1), 3),

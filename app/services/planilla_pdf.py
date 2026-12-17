@@ -1,11 +1,12 @@
 import io
 from datetime import date
+from pathlib import Path
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -209,7 +210,50 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
     pw = landscape(A4)[0] - 2.4 * cm
 
     elementos = []
-    elementos += encabezado_institucional(pw, "Nómina Oficial y Control de Asistencia")
+    NEGRO = colors.HexColor("#111827")
+    logo_path = Path(__file__).resolve().parents[3] / "fronttecba" / "src" / "img" / "LogoTecbaPdf.png"
+    logo_flowable: object = ""
+    if logo_path.exists():
+        logo_flowable = Image(str(logo_path), width=3.2 * cm, height=1.1 * cm, kind="proportional")
+
+    cab_inst = Table(
+        [
+            [
+                logo_flowable,
+                Paragraph(
+                    "<b>SGETECBA</b><br/><font size=8 color='#475569'>Sistema de Gestión Estudiantil TECBA</font>",
+                    ParagraphStyle("cab_titulo", fontName="Helvetica-Bold", fontSize=12, textColor=NEGRO, leading=14),
+                ),
+                Paragraph(
+                    f"<font size=8 color='#475569'>Generado:<br/>{date.today().strftime('%d/%m/%Y')}</font>",
+                    ParagraphStyle("cab_fecha", fontName="Helvetica", fontSize=8, alignment=2, textColor=colors.HexColor("#475569")),
+                ),
+            ],
+            [
+                Paragraph(
+                    "NÓMINA OFICIAL Y CONTROL DE ASISTENCIA",
+                    ParagraphStyle("cab_banda", fontName="Helvetica-Bold", fontSize=10, alignment=1, textColor=colors.white),
+                ),
+                "",
+                "",
+            ],
+        ],
+        colWidths=[3.6 * cm, pw - 6.6 * cm, 3.0 * cm],
+    )
+    cab_inst.setStyle(TableStyle([
+        ("SPAN", (0, 1), (-1, 1)),
+        ("BOX", (0, 0), (-1, 0), 1.0, NEGRO),
+        ("BACKGROUND", (0, 1), (-1, 1), NEGRO),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, 0), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ("TOPPADDING", (0, 1), (-1, 1), 5),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    elementos.append(cab_inst)
+    elementos.append(Spacer(1, 0.25 * cm))
     elementos += caja_resumen([
         ("Materia",   f"{oferta['asignatura_codigo'] or ''} - {oferta['asignatura_nombre']}"),
         ("Carrera",   oferta["carrera_nombre"] or "—"),
@@ -238,10 +282,10 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
     tabla.setStyle(TableStyle([
         ("FONTNAME",       (0, 0), (-1, 1), "Helvetica-Bold"),
         ("FONTSIZE",       (0, 0), (-1, -1), 7.5),
-        ("BACKGROUND",     (0, 0), (-1, 0), NARANJA),
+        ("BACKGROUND",     (0, 0), (-1, 0), NEGRO),
         ("TEXTCOLOR",      (0, 0), (-1, 0), colors.white),
-        ("BACKGROUND",     (0, 1), (-1, 1), colors.HexColor("#FFF0E8")),
-        ("TEXTCOLOR",      (0, 1), (-1, 1), colors.HexColor("#7C2D12")),
+        ("BACKGROUND",     (0, 1), (-1, 1), colors.HexColor("#F1F5F9")),
+        ("TEXTCOLOR",      (0, 1), (-1, 1), NEGRO),
         ("ALIGN",          (0, 0), (2, -1), "CENTER"),
         ("ALIGN",          (4, 0), (-1, -1), "CENTER"),
         ("VALIGN",         (0, 0), (-1, -1), "MIDDLE"),

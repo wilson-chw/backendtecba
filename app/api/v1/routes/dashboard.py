@@ -15,10 +15,16 @@ router = APIRouter()
 
 @router.get("/resumen", response_model=DashboardResumen)
 def dashboard_resumen(
+    periodos: Optional[str] = Query(None, description="IDs de períodos académicos separados por coma"),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ) -> DashboardResumen:
-    return get_dashboard_resumen(db)
+    periodos_ids: list[int] | None = None
+    if periodos:
+        parsed = [int(x.strip()) for x in periodos.split(",") if x.strip().isdigit()]
+        if parsed:
+            periodos_ids = parsed
+    return get_dashboard_resumen(db, periodos_ids=periodos_ids)
 
 
 @router.get("/docente/resumen", response_model=DashboardDocenteResumen)

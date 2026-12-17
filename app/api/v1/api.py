@@ -10,6 +10,7 @@ from app.api.v1.routes import (
     carreras,
     clases_planificadas,
     convalidaciones,
+    control_entregas,
     dashboard,
     docente,
     docentes,
@@ -75,4 +76,5 @@ api_router.include_router(turnos.router,                      prefix="/turnos", 
 api_router.include_router(parametros_institucionales.router,  prefix="/parametros-institucionales",  tags=["ParametrosInstitucionales"])
 api_router.include_router(cajera.router,                      prefix="/cajera",                      tags=["Cajera"])
 api_router.include_router(notas_finales.router,               prefix="/notas-finales",               tags=["NotasFinales"])
+api_router.include_router(control_entregas.router,            prefix="/control-entregas",            tags=["ControlEntregas"])
 api_router.include_router(aulas.router)
