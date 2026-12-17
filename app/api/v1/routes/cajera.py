@@ -3,11 +3,12 @@ import json
 import uuid
 from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, status, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text, bindparam
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.deps import require_roles
 from app.core.roles import ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
@@ -112,6 +113,7 @@ class PlanPagoItemCreate(BaseModel):
     fecha_vencimiento: Optional[date] = None
     monto: float = Field(ge=0)
     monto_beca: float = Field(default=0, ge=0)
+    deuda_historica_id: Optional[int] = None
     orden: int = 0
 
 
@@ -259,6 +261,90 @@ def _require_turno_si_es_cajero(db: Session, current_user: dict) -> None:
                     "registrar pagos u operaciones. Presiona «Iniciar Jornada / Abrir Caja» para continuar."
                 ),
             )
+
+
+def _ensure_deudas_historicas_schema(db: Session) -> None:
+    """Garantiza que las tablas de deudas históricas y plan_pago_items tengan las columnas necesarias."""
+    dh_cols = [
+        "nro VARCHAR(30)",
+        "codigo_estudiante VARCHAR(60)",
+        "genero VARCHAR(20)",
+        "telefono VARCHAR(40)",
+        "correo VARCHAR(150)",
+        "turno VARCHAR(40)",
+        "regimen VARCHAR(40)",
+        "plan_pago VARCHAR(60)",
+        "cantidad_materias INTEGER",
+        "deuda_pasada_2025 NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "saldo_1_2026 NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "saldo_2_2026 NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "monto_pagado_directo NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "observacion TEXT",
+    ]
+    for col_def in dh_cols:
+        db.execute(text(f"ALTER TABLE sgetecba.deudas_historicas ADD COLUMN IF NOT EXISTS {col_def}"))
+    db.execute(
+        text(
+            "ALTER TABLE sgetecba.plan_pago_items "
+            "ADD COLUMN IF NOT EXISTS deuda_historica_id INTEGER REFERENCES sgetecba.deudas_historicas(id) ON DELETE SET NULL"
+        )
+    )
+
+
+def _sync_deudas_historicas(db: Session, deuda_ids: list[int] | None = None) -> None:
+    """Recalcula monto_pagado, saldo y estado_deuda sumando pagos directos + pagos en planes activos."""
+    _ensure_deudas_historicas_schema(db)
+    filtro = ""
+    params: dict[str, Any] = {}
+    if deuda_ids is not None:
+        clean_ids = sorted({int(x) for x in deuda_ids if x})
+        if not clean_ids:
+            return
+        filtro = "WHERE dh.id = ANY(:ids)"
+        params["ids"] = clean_ids
+
+    db.execute(
+        text(f"""
+            WITH pagado_planes AS (
+                SELECT
+                    ppi.deuda_historica_id AS dh_id,
+                    COALESCE(SUM(ppi.monto_pagado + COALESCE(ppi.monto_descuento, 0) + COALESCE(ppi.monto_beca, 0)), 0) AS total_en_planes
+                FROM sgetecba.plan_pago_items ppi
+                JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+                WHERE ppi.deuda_historica_id IS NOT NULL
+                  AND ppe.eliminado_en IS NULL
+                GROUP BY ppi.deuda_historica_id
+            ),
+            calc AS (
+                SELECT
+                    dh.id,
+                    LEAST(
+                        COALESCE(dh.monto_total, 0),
+                        COALESCE(dh.monto_pagado_directo, 0) + COALESCE(pp.total_en_planes, 0)
+                    ) AS nuevo_pagado,
+                    GREATEST(
+                        0.0,
+                        COALESCE(dh.monto_total, 0) - (COALESCE(dh.monto_pagado_directo, 0) + COALESCE(pp.total_en_planes, 0))
+                    ) AS nuevo_saldo,
+                    COALESCE(dh.monto_total, 0) AS monto_tot
+                FROM sgetecba.deudas_historicas dh
+                LEFT JOIN pagado_planes pp ON pp.dh_id = dh.id
+                {filtro}
+            )
+            UPDATE sgetecba.deudas_historicas dh
+            SET monto_pagado = c.nuevo_pagado,
+                saldo = c.nuevo_saldo,
+                estado_deuda = CASE
+                    WHEN c.monto_tot <= 0 THEN 'AL_DIA'
+                    WHEN c.nuevo_saldo <= 0.01 THEN 'PAGADO'
+                    ELSE 'PENDIENTE'
+                END,
+                actualizado_en = NOW()
+            FROM calc c
+            WHERE dh.id = c.id
+        """),
+        params,
+    )
 
 
 @router.get("/dashboard")
@@ -466,17 +552,44 @@ def dashboard_caja(
         for row in db.execute(extra_ant_stmt, {"pids": p_ids}).mappings().all()
     }
 
+    # Pagos/montos de ítems DEUDA_HISTORICA incluidos en planes del período actual se separan a Ingreso Extra
+    hist_plan_stmt = text("""
+        SELECT
+            ppe.id AS plan_id,
+            ppe.estudiante_id,
+            COALESCE(SUM(ppi.monto), 0) AS hist_plan,
+            COALESCE(SUM(ppi.monto_pagado), 0) AS hist_pagado,
+            COALESCE(SUM(GREATEST(0, ppi.monto - COALESCE(ppi.monto_beca, 0) - COALESCE(ppi.monto_pagado, 0) - COALESCE(ppi.monto_descuento, 0))), 0) AS hist_saldo
+        FROM sgetecba.plan_pago_items ppi
+        JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+        WHERE ppe.eliminado_en IS NULL
+          AND ppe.periodo_academico_id IN :pids
+          AND ppi.tipo = 'DEUDA_HISTORICA'
+        GROUP BY ppe.id, ppe.estudiante_id
+    """).bindparams(bindparam("pids", expanding=True))
+    hist_por_plan: dict[int, dict[str, float]] = {}
+    for hr in db.execute(hist_plan_stmt, {"pids": p_ids}).mappings().all():
+        pid_h = int(hr["plan_id"])
+        eid_h = int(hr["estudiante_id"])
+        hp = float(hr["hist_plan"] or 0)
+        hpag = float(hr["hist_pagado"] or 0)
+        hsal = float(hr["hist_saldo"] or 0)
+        hist_por_plan[pid_h] = {"plan": hp, "pagado": hpag, "saldo": hsal}
+        if hpag > 0:
+            extra_por_estudiante[eid_h] = extra_por_estudiante.get(eid_h, 0.0) + hpag
+
     carreras_map = {}
 
     for r in detalle_rows:
         eid = int(r["estudiante_id"])
         st_code = (r["estado_codigo"] or "INSCRITO").upper()
         cond = (r["condicion"] or "REGULAR").upper()
-        t_plan = float(r["total_plan"] or 0)
-        t_pagado = float(r["total_pagado"] or 0)
-        t_beca = float(r["total_beca"] or 0)
-        t_saldo = float(r["saldo"] or 0)
         plan_id = int(r["plan_id"]) if r["plan_id"] is not None else None
+        h_adj = hist_por_plan.get(plan_id, {"plan": 0.0, "pagado": 0.0, "saldo": 0.0}) if plan_id else {"plan": 0.0, "pagado": 0.0, "saldo": 0.0}
+        t_plan = max(0.0, float(r["total_plan"] or 0) - h_adj["plan"])
+        t_pagado = max(0.0, float(r["total_pagado"] or 0) - h_adj["pagado"])
+        t_beca = float(r["total_beca"] or 0)
+        t_saldo = max(0.0, float(r["saldo"] or 0) - h_adj["saldo"])
 
         if plan_id:
             planes_count += 1
@@ -1245,7 +1358,7 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
     items = db.execute(
         text("""
             SELECT id, tipo, nro_cuota, descripcion, observacion, fecha_vencimiento,
-                   monto, monto_pagado, monto_beca, monto_descuento, beca_id, estado, orden
+                   monto, monto_pagado, monto_beca, monto_descuento, beca_id, deuda_historica_id, estado, orden
             FROM sgetecba.plan_pago_items
             WHERE plan_id = :id
             ORDER BY orden, id
@@ -1544,7 +1657,7 @@ def aplicar_beca_plan(
 
     items = db.execute(
         text("""
-            SELECT id, descripcion, monto, monto_pagado, monto_beca, monto_descuento, estado
+            SELECT id, tipo, descripcion, monto, monto_pagado, monto_beca, monto_descuento, estado
             FROM sgetecba.plan_pago_items
             WHERE plan_id = :pid
             ORDER BY orden, id
@@ -1565,6 +1678,11 @@ def aplicar_beca_plan(
     hay_cambios = False
     for item_id, item in items_por_id.items():
         nuevo_beca = float(montos[item_id])
+        if (item.get("tipo") or "").upper() == "DEUDA_HISTORICA" and nuevo_beca > 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Las becas de la gestión actual no pueden aplicarse sobre ítems de deuda histórica.",
+            )
         monto = float(item["monto"] or 0)
         pagado = float(item["monto_pagado"] or 0)
         descuento = float(item["monto_descuento"] or 0)
@@ -1801,6 +1919,55 @@ def guardar_plan_pago(
         if mat_periodo is not None:
             periodo_id_final = int(mat_periodo)
 
+    _ensure_deudas_historicas_schema(db)
+    deudas_hist_validar: dict[int, float] = {}
+    for item in payload.items:
+        tipo_chk = item.tipo.strip().upper()
+        if tipo_chk == "DEUDA_HISTORICA" or item.deuda_historica_id is not None:
+            if not item.deuda_historica_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="El ítem DEUDA_HISTORICA debe especificar deuda_historica_id.",
+                )
+            dh_id = int(item.deuda_historica_id)
+            if dh_id in deudas_hist_validar:
+                raise HTTPException(status_code=400, detail="No podés incluir la misma deuda histórica dos veces en el plan.")
+            dh_row = db.execute(
+                text("SELECT id, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
+                {"id": dh_id},
+            ).mappings().first()
+            if not dh_row:
+                raise HTTPException(status_code=404, detail=f"Deuda histórica #{dh_id} no encontrada.")
+            dh_saldo = float(dh_row["saldo"] or 0)
+            if dh_saldo <= 0.005:
+                raise HTTPException(status_code=400, detail=f"La deuda histórica #{dh_id} ya se encuentra pagada.")
+            if float(item.monto or 0) > dh_saldo + 0.01:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"El monto de deuda histórica (Bs {float(item.monto):.2f}) supera su saldo pendiente (Bs {dh_saldo:.2f}).",
+                )
+            plan_existente_dh = db.execute(
+                text("""
+                    SELECT ppe.id
+                    FROM sgetecba.plan_pago_items ppi
+                    JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+                    WHERE ppi.deuda_historica_id = :dhid AND ppe.eliminado_en IS NULL
+                    LIMIT 1
+                """),
+                {"dhid": dh_id},
+            ).scalar()
+            if plan_existente_dh:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"La deuda histórica #{dh_id} ya está incluida en el Plan N° {plan_existente_dh}.",
+                )
+            if float(item.monto_beca or 0) > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Las becas de la gestión actual no pueden cubrir deudas históricas.",
+                )
+            deudas_hist_validar[dh_id] = dh_saldo
+
     plan_id = db.execute(
         text("""
             INSERT INTO sgetecba.planes_pago_estudiante
@@ -1836,16 +2003,16 @@ def guardar_plan_pago(
 
     for index, item in enumerate(payload.items):
         tipo = item.tipo.strip().upper()
-        if tipo not in {"ADMISION", "MATRICULA", "PRACTICA", "GRADUACION", "CUOTA", "OTRO", "OTRO_INGRESO", "ARANCEL"}:
+        if tipo not in {"ADMISION", "MATRICULA", "PRACTICA", "GRADUACION", "CUOTA", "OTRO", "OTRO_INGRESO", "ARANCEL", "DEUDA_HISTORICA"}:
             raise HTTPException(status_code=400, detail=f"Tipo de ítem no válido: {item.tipo}.")
         db.execute(
             text("""
                 INSERT INTO sgetecba.plan_pago_items
                     (plan_id, tipo, nro_cuota, descripcion, observacion, fecha_vencimiento,
-                     monto, monto_beca, beca_id, monto_pagado, estado, orden)
+                     monto, monto_beca, beca_id, deuda_historica_id, monto_pagado, estado, orden)
                 VALUES
                     (:plan_id, :tipo, :nro_cuota, :descripcion, :observacion, :fecha,
-                     :monto, :monto_beca, :beca_id, 0, :estado, :orden)
+                     :monto, :monto_beca, :beca_id, :deuda_historica_id, 0, :estado, :orden)
             """),
             {
                 "plan_id": plan_id,
@@ -1857,6 +2024,7 @@ def guardar_plan_pago(
                 "monto": item.monto,
                 "monto_beca": float(item.monto_beca or 0),
                 "beca_id": payload.beca_id if float(item.monto_beca or 0) > 0 else None,
+                "deuda_historica_id": int(item.deuda_historica_id) if item.deuda_historica_id else None,
                 "estado": (
                     "PAGADO" if item.monto <= 0
                     else "CUBIERTO_BECA" if float(item.monto_beca or 0) >= item.monto - 0.005
@@ -2039,7 +2207,7 @@ def pagar_items_plan(
     item_ids = list(montos.keys())
     items = db.execute(
         text("""
-            SELECT id, tipo, descripcion, monto, monto_pagado, monto_beca, monto_descuento
+            SELECT id, tipo, descripcion, monto, monto_pagado, monto_beca, monto_descuento, deuda_historica_id
             FROM sgetecba.plan_pago_items
             WHERE plan_id = :pid AND id = ANY(:ids)
             ORDER BY orden, id
@@ -2288,6 +2456,9 @@ def pagar_items_plan(
                 """),
                 {"estado_id": estado_pago_id, "id": plan["matriculacion_id"]},
             )
+    dh_ids_pagadas = [int(it["deuda_historica_id"]) for it in items if it.get("deuda_historica_id")]
+    if dh_ids_pagadas:
+        _sync_deudas_historicas(db, dh_ids_pagadas)
     db.commit()
     return {
         "ok": True,
@@ -2751,6 +2922,23 @@ def eliminar_pagos_anticipos_estudiante(
         {"eid": estudiante_id},
     )
 
+    dh_ids_hist = [
+        int(r)
+        for r in db.execute(
+            text("""
+                SELECT DISTINCT ppi.deuda_historica_id
+                FROM sgetecba.plan_pago_items ppi
+                JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+                WHERE ppe.estudiante_id = :eid
+                  AND ppe.eliminado_en IS NULL
+                  AND ppi.deuda_historica_id IS NOT NULL
+            """),
+            {"eid": estudiante_id},
+        ).scalars().all()
+    ]
+    if dh_ids_hist:
+        _sync_deudas_historicas(db, dh_ids_hist)
+
     db.commit()
     return {
         "ok": True,
@@ -2870,7 +3058,7 @@ def eliminar_pago_individual(
 
     if pago["plan_item_id"]:
         item = db.execute(
-            text("SELECT id, plan_id, monto, monto_pagado, monto_beca, monto_descuento FROM sgetecba.plan_pago_items WHERE id = :id"),
+            text("SELECT id, plan_id, monto, monto_pagado, monto_beca, monto_descuento, deuda_historica_id FROM sgetecba.plan_pago_items WHERE id = :id"),
             {"id": pago["plan_item_id"]},
         ).mappings().first()
         if item:
@@ -2939,6 +3127,8 @@ def eliminar_pago_individual(
                         "pid": plan_id,
                     },
                 )
+            if item.get("deuda_historica_id"):
+                _sync_deudas_historicas(db, [int(item["deuda_historica_id"])])
 
     db.commit()
     return {"ok": True, "mensaje": f"Pago {pago['numero_recibo']} eliminado correctamente."}
@@ -2959,6 +3149,18 @@ def eliminar_plan_pago(
     if not plan:
         raise HTTPException(status_code=404, detail="Plan de pagos no encontrado.")
 
+    dh_ids_plan = [
+        int(r)
+        for r in db.execute(
+            text("""
+                SELECT DISTINCT deuda_historica_id
+                FROM sgetecba.plan_pago_items
+                WHERE plan_id = :id AND deuda_historica_id IS NOT NULL
+            """),
+            {"id": plan_id},
+        ).scalars().all()
+    ]
+
     # Soft-delete payments linked to items of this plan
     db.execute(
         text("""
@@ -2971,6 +3173,9 @@ def eliminar_plan_pago(
 
     # Soft delete plan
     db.execute(text("UPDATE sgetecba.planes_pago_estudiante SET eliminado_en = now() WHERE id = :id"), {"id": plan_id})
+
+    if dh_ids_plan:
+        _sync_deudas_historicas(db, dh_ids_plan)
 
     db.commit()
     return {"ok": True, "mensaje": f"Plan #{plan_id} eliminado exitosamente."}
@@ -5831,6 +6036,69 @@ def verificar_deuda_estudiante(
             "plan_estado": d["plan_estado"],
         })
 
+    # Consulta separada a sgetecba.deudas_historicas (no altera tiene_deuda ni flujo actual)
+    deudas_historicas_list: list[dict] = []
+    total_deuda_historica = 0.0
+    tiene_tabla_hist = db.execute(text("SELECT to_regclass('sgetecba.deudas_historicas')")).scalar()
+    if tiene_tabla_hist:
+        est_row = db.execute(
+            text("SELECT TRIM(COALESCE(cedula_identidad, '')) AS ci FROM sgetecba.estudiantes WHERE id = :eid"),
+            {"eid": estudiante_id},
+        ).mappings().first()
+        est_ci = str(est_row["ci"] or "").strip() if est_row else ""
+        est_digits = "".join(ch for ch in est_ci if ch.isdigit())
+
+        hist_rows = db.execute(
+            text("""
+                SELECT dh.id, dh.ci, dh.nombre_completo, dh.carrera, dh.turno, dh.gestion, dh.regimen, dh.plan_pago,
+                       dh.cantidad_materias, dh.estado_academico,
+                       COALESCE(dh.deuda_pasada_2025, 0) AS deuda_pasada_2025,
+                       COALESCE(dh.saldo_1_2026, 0) AS saldo_1_2026,
+                       COALESCE(dh.saldo_2_2026, 0) AS saldo_2_2026,
+                       COALESCE(dh.saldo, 0) AS saldo,
+                       COALESCE(dh.monto_total, 0) AS monto_total,
+                       dh.observacion,
+                       (
+                           SELECT ppe.id
+                           FROM sgetecba.plan_pago_items ppi
+                           JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+                           WHERE ppi.deuda_historica_id = dh.id AND ppe.eliminado_en IS NULL
+                           ORDER BY ppe.id DESC LIMIT 1
+                       ) AS plan_asignado_id
+                FROM sgetecba.deudas_historicas dh
+                WHERE COALESCE(dh.saldo, 0) > 0.01
+                  AND (
+                    dh.estudiante_id = :eid
+                    OR (:est_ci != '' AND UPPER(TRIM(dh.ci)) = UPPER(:est_ci))
+                    OR (:est_digits != '' AND regexp_replace(dh.ci, '[^0-9]', '', 'g') = :est_digits)
+                  )
+                ORDER BY dh.saldo DESC, dh.id DESC
+            """),
+            {"eid": estudiante_id, "est_ci": est_ci, "est_digits": est_digits},
+        ).mappings().all()
+        for hr in hist_rows:
+            s_hist = round(float(hr["saldo"] or 0), 2)
+            total_deuda_historica += s_hist
+            deudas_historicas_list.append({
+                "id": hr["id"],
+                "ci": hr["ci"],
+                "nombre_completo": hr["nombre_completo"],
+                "carrera": hr["carrera"] or "—",
+                "turno": hr["turno"] or "—",
+                "estado_academico": hr["estado_academico"] or "INSCRITO",
+                "gestion": hr["gestion"] or "—",
+                "regimen": hr["regimen"] or "—",
+                "plan_pago": hr["plan_pago"] or "—",
+                "cantidad_materias": hr["cantidad_materias"],
+                "deuda_pasada_2025": round(float(hr["deuda_pasada_2025"] or 0), 2),
+                "saldo_1_2026": round(float(hr["saldo_1_2026"] or 0), 2),
+                "saldo_2_2026": round(float(hr["saldo_2_2026"] or 0), 2),
+                "monto_total": round(float(hr["monto_total"] or 0), 2),
+                "saldo": s_hist,
+                "observacion": hr["observacion"] or "",
+                "plan_asignado_id": int(hr["plan_asignado_id"]) if hr["plan_asignado_id"] is not None else None,
+            })
+
     return {
         "estudiante_id": estudiante_id,
         "tiene_deuda": len(detalles) > 0,
@@ -5838,6 +6106,9 @@ def verificar_deuda_estudiante(
         "tiene_deuda_anterior": tiene_deuda_anterior,
         "total_deuda_anterior": round(total_deuda_anterior, 2),
         "detalles": detalles,
+        "tiene_deuda_historica": len(deudas_historicas_list) > 0,
+        "total_deuda_historica": round(total_deuda_historica, 2),
+        "deudas_historicas": deudas_historicas_list,
     }
 
 
@@ -6145,114 +6416,6 @@ def exportar_padron_estudiantes_consolidado_pdf(
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
-
-class DeudaHistoricaItemIn(BaseModel):
-    ci: str
-    nombre_completo: Optional[str] = "—"
-    carrera: Optional[str] = "—"
-    gestion: Optional[str] = "—"
-    estado_academico: Optional[str] = "INSCRITO"
-    observacion: Optional[str] = ""
-    monto_total: float
-
-
-class DeudaHistoricaImportIn(BaseModel):
-    items: list[DeudaHistoricaItemIn]
-
-
-class DeudaHistoricaPagoIn(BaseModel):
-    monto: float = Field(..., gt=0)
-
-
-@router.get("/deudas-historicas")
-def listar_deudas_historicas(
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    rows = db.execute(
-        text("""
-            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
-                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
-            FROM sgetecba.deudas_historicas
-            ORDER BY id DESC
-        """)
-    ).mappings().all()
-    return {"items": [dict(r) for r in rows]}
-
-
-@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
-def importar_deudas_historicas(
-    payload: DeudaHistoricaImportIn,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    insertados = 0
-    for it in payload.items:
-        ci_clean = str(it.ci or "").strip()
-        if not ci_clean:
-            continue
-        est = db.execute(
-            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
-            {"ci": ci_clean},
-        ).mappings().first()
-        est_id = est["id"] if est else None
-        nombre = (it.nombre_completo or "").strip()
-        if (not nombre or nombre == "—") and est:
-            nombre = est["nombre_completo"]
-        monto = float(it.monto_total or 0)
-        db.execute(
-            text("""
-                INSERT INTO sgetecba.deudas_historicas
-                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
-                VALUES
-                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
-            """),
-            {
-                "eid": est_id,
-                "ci": ci_clean,
-                "nombre": nombre or "—",
-                "carrera": (it.carrera or "—").strip(),
-                "gestion": (it.gestion or "—").strip(),
-                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
-                "obs": (it.observacion or "").strip(),
-                "monto": monto,
-            },
-        )
-        insertados += 1
-    db.commit()
-    return {"ok": True, "insertados": insertados}
-
-
-@router.post("/deudas-historicas/{deuda_id}/pagar")
-def pagar_deuda_historica(
-    deuda_id: int,
-    payload: DeudaHistoricaPagoIn,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    row = db.execute(
-        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
-        {"id": deuda_id},
-    ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
-    saldo_actual = float(row["saldo"] or 0)
-    pago = min(float(payload.monto), saldo_actual)
-    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
-    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
-    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
-    db.execute(
-        text("""
-            UPDATE sgetecba.deudas_historicas
-            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
-            WHERE id = :id
-        """),
-        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
-    )
-    db.commit()
-    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
-
-
 @router.get("/cierres-gestion/{periodo_id}/informe-ejecutivo-pdf")
 def exportar_informe_ejecutivo_cierre_pdf(
     periodo_id: int,
@@ -6315,114 +6478,6 @@ def exportar_informe_ejecutivo_cierre_pdf(
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
-
-class DeudaHistoricaItemIn(BaseModel):
-    ci: str
-    nombre_completo: Optional[str] = "—"
-    carrera: Optional[str] = "—"
-    gestion: Optional[str] = "—"
-    estado_academico: Optional[str] = "INSCRITO"
-    observacion: Optional[str] = ""
-    monto_total: float
-
-
-class DeudaHistoricaImportIn(BaseModel):
-    items: list[DeudaHistoricaItemIn]
-
-
-class DeudaHistoricaPagoIn(BaseModel):
-    monto: float = Field(..., gt=0)
-
-
-@router.get("/deudas-historicas")
-def listar_deudas_historicas(
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    rows = db.execute(
-        text("""
-            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
-                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
-            FROM sgetecba.deudas_historicas
-            ORDER BY id DESC
-        """)
-    ).mappings().all()
-    return {"items": [dict(r) for r in rows]}
-
-
-@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
-def importar_deudas_historicas(
-    payload: DeudaHistoricaImportIn,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    insertados = 0
-    for it in payload.items:
-        ci_clean = str(it.ci or "").strip()
-        if not ci_clean:
-            continue
-        est = db.execute(
-            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
-            {"ci": ci_clean},
-        ).mappings().first()
-        est_id = est["id"] if est else None
-        nombre = (it.nombre_completo or "").strip()
-        if (not nombre or nombre == "—") and est:
-            nombre = est["nombre_completo"]
-        monto = float(it.monto_total or 0)
-        db.execute(
-            text("""
-                INSERT INTO sgetecba.deudas_historicas
-                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
-                VALUES
-                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
-            """),
-            {
-                "eid": est_id,
-                "ci": ci_clean,
-                "nombre": nombre or "—",
-                "carrera": (it.carrera or "—").strip(),
-                "gestion": (it.gestion or "—").strip(),
-                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
-                "obs": (it.observacion or "").strip(),
-                "monto": monto,
-            },
-        )
-        insertados += 1
-    db.commit()
-    return {"ok": True, "insertados": insertados}
-
-
-@router.post("/deudas-historicas/{deuda_id}/pagar")
-def pagar_deuda_historica(
-    deuda_id: int,
-    payload: DeudaHistoricaPagoIn,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    row = db.execute(
-        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
-        {"id": deuda_id},
-    ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
-    saldo_actual = float(row["saldo"] or 0)
-    pago = min(float(payload.monto), saldo_actual)
-    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
-    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
-    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
-    db.execute(
-        text("""
-            UPDATE sgetecba.deudas_historicas
-            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
-            WHERE id = :id
-        """),
-        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
-    )
-    db.commit()
-    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
-
-
 @router.get("/cierres-gestion/{periodo_id}/padron-deudores-pdf")
 def exportar_padron_deudores_pdf(
     periodo_id: int,
@@ -6481,114 +6536,6 @@ def exportar_padron_deudores_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-class DeudaHistoricaItemIn(BaseModel):
-    ci: str
-    nombre_completo: Optional[str] = "—"
-    carrera: Optional[str] = "—"
-    gestion: Optional[str] = "—"
-    estado_academico: Optional[str] = "INSCRITO"
-    observacion: Optional[str] = ""
-    monto_total: float
-
-
-class DeudaHistoricaImportIn(BaseModel):
-    items: list[DeudaHistoricaItemIn]
-
-
-class DeudaHistoricaPagoIn(BaseModel):
-    monto: float = Field(..., gt=0)
-
-
-@router.get("/deudas-historicas")
-def listar_deudas_historicas(
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    rows = db.execute(
-        text("""
-            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
-                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
-            FROM sgetecba.deudas_historicas
-            ORDER BY id DESC
-        """)
-    ).mappings().all()
-    return {"items": [dict(r) for r in rows]}
-
-
-@router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
-def importar_deudas_historicas(
-    payload: DeudaHistoricaImportIn,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    insertados = 0
-    for it in payload.items:
-        ci_clean = str(it.ci or "").strip()
-        if not ci_clean:
-            continue
-        est = db.execute(
-            text("SELECT id, nombre_completo FROM sgetecba.estudiantes WHERE TRIM(cedula_identidad) = :ci AND eliminado_en IS NULL LIMIT 1"),
-            {"ci": ci_clean},
-        ).mappings().first()
-        est_id = est["id"] if est else None
-        nombre = (it.nombre_completo or "").strip()
-        if (not nombre or nombre == "—") and est:
-            nombre = est["nombre_completo"]
-        monto = float(it.monto_total or 0)
-        db.execute(
-            text("""
-                INSERT INTO sgetecba.deudas_historicas
-                    (estudiante_id, ci, nombre_completo, carrera, gestion, estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda)
-                VALUES
-                    (:eid, :ci, :nombre, :carrera, :gestion, :estado_acad, :obs, :monto, 0, :monto, 'PENDIENTE')
-            """),
-            {
-                "eid": est_id,
-                "ci": ci_clean,
-                "nombre": nombre or "—",
-                "carrera": (it.carrera or "—").strip(),
-                "gestion": (it.gestion or "—").strip(),
-                "estado_acad": (it.estado_academico or "INSCRITO").strip().upper(),
-                "obs": (it.observacion or "").strip(),
-                "monto": monto,
-            },
-        )
-        insertados += 1
-    db.commit()
-    return {"ok": True, "insertados": insertados}
-
-
-@router.post("/deudas-historicas/{deuda_id}/pagar")
-def pagar_deuda_historica(
-    deuda_id: int,
-    payload: DeudaHistoricaPagoIn,
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
-):
-    row = db.execute(
-        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
-        {"id": deuda_id},
-    ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
-    saldo_actual = float(row["saldo"] or 0)
-    pago = min(float(payload.monto), saldo_actual)
-    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
-    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
-    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
-    db.execute(
-        text("""
-            UPDATE sgetecba.deudas_historicas
-            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
-            WHERE id = :id
-        """),
-        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
-    )
-    db.commit()
-    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
-
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # PANEL DE CONTROL CAJERA — solo los cobros del operador logueado
@@ -6851,20 +6798,423 @@ class DeudaHistoricaPagoIn(BaseModel):
     monto: float = Field(..., gt=0)
 
 
+def _ensure_deudas_historicas_schema(db: Session) -> None:
+    """Garantiza que la tabla sgetecba.deudas_historicas tenga todas las columnas requeridas."""
+    cols = [
+        "nro VARCHAR(30)",
+        "codigo_estudiante VARCHAR(60)",
+        "genero VARCHAR(20)",
+        "telefono VARCHAR(40)",
+        "correo VARCHAR(150)",
+        "turno VARCHAR(40)",
+        "regimen VARCHAR(40)",
+        "plan_pago VARCHAR(60)",
+        "cantidad_materias INTEGER",
+        "deuda_pasada_2025 NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "saldo_1_2026 NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "saldo_2_2026 NUMERIC(12, 2) NOT NULL DEFAULT 0",
+        "observacion TEXT",
+    ]
+    for col_def in cols:
+        db.execute(text(f"ALTER TABLE sgetecba.deudas_historicas ADD COLUMN IF NOT EXISTS {col_def}"))
+
+
 @router.get("/deudas-historicas")
 def listar_deudas_historicas(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ):
+    _ensure_deudas_historicas_schema(db)
     rows = db.execute(
         text("""
-            SELECT id, estudiante_id, ci, nombre_completo, carrera, gestion,
-                   estado_academico, observacion, monto_total, monto_pagado, saldo, estado_deuda, creado_en
-            FROM sgetecba.deudas_historicas
-            ORDER BY id DESC
+            SELECT dh.id, dh.estudiante_id, dh.nro, dh.codigo_estudiante, dh.ci, dh.nombre_completo,
+                   dh.genero, dh.telefono, dh.correo, dh.carrera, dh.turno, dh.estado_academico,
+                   dh.gestion, dh.regimen, dh.plan_pago, dh.cantidad_materias,
+                   dh.deuda_pasada_2025, dh.saldo_1_2026, dh.saldo_2_2026,
+                   dh.observacion, dh.monto_total, dh.monto_pagado, dh.saldo, dh.estado_deuda, dh.creado_en,
+                   (
+                       SELECT ppe.id
+                       FROM sgetecba.plan_pago_items ppi
+                       JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+                       WHERE ppi.deuda_historica_id = dh.id AND ppe.eliminado_en IS NULL
+                       ORDER BY ppe.id DESC LIMIT 1
+                   ) AS plan_asignado_id
+            FROM sgetecba.deudas_historicas dh
+            ORDER BY dh.saldo DESC, dh.nombre_completo ASC, dh.id DESC
         """)
     ).mappings().all()
-    return {"items": [dict(r) for r in rows]}
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["deuda_pasada_2025"] = float(d.get("deuda_pasada_2025") or 0)
+        d["saldo_1_2026"] = float(d.get("saldo_1_2026") or 0)
+        d["saldo_2_2026"] = float(d.get("saldo_2_2026") or 0)
+        d["monto_total"] = float(d.get("monto_total") or 0)
+        d["monto_pagado"] = float(d.get("monto_pagado") or 0)
+        d["saldo"] = float(d.get("saldo") or 0)
+        d["plan_asignado_id"] = int(d["plan_asignado_id"]) if d.get("plan_asignado_id") is not None else None
+        items.append(d)
+    return {"items": items}
+
+
+@router.delete("/deudas-historicas")
+def limpiar_deudas_historicas(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    res = db.execute(text("DELETE FROM sgetecba.deudas_historicas"))
+    db.commit()
+    return {"ok": True, "eliminados": res.rowcount or 0}
+
+
+def _to_num_excel(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace("Bs", "").replace(",", "").strip()
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def _to_str_excel(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
+def _norm_header(val: Any) -> str:
+    if val is None:
+        return ""
+    import unicodedata
+    s = str(val).strip().upper()
+    s = "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+    return " ".join(s.split())
+
+
+def _norm_name(val: Any) -> str:
+    if val is None:
+        return ""
+    import unicodedata
+    s = str(val).strip().upper()
+    s = "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+    return " ".join(s.split())
+
+
+def _procesar_deudas_historicas_stream(
+    db: Session,
+    content: bytes,
+    solo_con_deuda: bool = False,
+    reemplazar: bool = True,
+):
+    """Genera eventos NDJSON con el progreso real de importación desde Excel."""
+    import io
+    import openpyxl
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except Exception as exc:
+        yield {"tipo": "error", "error": f"No se pudo leer el archivo .xlsx: {exc}"}
+        return
+
+    ws = wb.active
+    all_rows = list(ws.iter_rows(values_only=True))
+    if not all_rows:
+        yield {"tipo": "error", "error": "La hoja de Excel no tiene filas."}
+        return
+
+    alias_map = {
+        "nro": ("N°", "Nº", "NRO", "NO", "NUM", "NUMERO"),
+        "codigo": ("CODIGO ESTUDIANTE", "CODIGO"),
+        "nombre": ("NOMBRE COMPLETO", "ESTUDIANTE", "NOMBRE"),
+        "ci": ("CI", "CEDULA DE IDENTIDAD", "CEDULA", "C.I."),
+        "genero": ("GENERO", "SEXO"),
+        "telefono": ("TELEFONO", "CELULAR", "TEL"),
+        "correo": ("CORREO", "EMAIL", "CORREO ELECTRONICO"),
+        "carrera": ("CARRERA",),
+        "turno": ("TURNO",),
+        "estado": ("ESTADO ACTUAL", "ESTADO ACADEMICO", "ESTADO"),
+        "gestion": ("GESTION",),
+        "regimen": ("REGIMEN",),
+        "plan_pago": ("PLAN DE PAGO",),
+        "materias": ("CANTIDAD DE MATERIAS", "CATIDAD DE MATERIAS", "MATERIAS"),
+        "deuda_2025": ("DEUDA PASADA 2025", "DEUDA PASADA", "DEUDA ANTERIOR"),
+        "saldo_1": ("SALDO POR COBRAR 1/2026", "SALDO 1/2026"),
+        "saldo_2": ("SALDO POR COBRAR 2/2026", "SALDO 2/2026"),
+        "total": ("TOTAL POR COBRAR GESTION 2026", "TOTAL POR COBRAR", "MONTO TOTAL", "MONTO TOTAL DEUDA"),
+        "obs": ("OBSERVACION", "OBSERVACIONES"),
+    }
+
+    col_map: dict[str, int] = {}
+    last_header_idx = -1
+    for r_idx in range(min(15, len(all_rows))):
+        row_vals = all_rows[r_idx]
+        found_in_row = False
+        for c_idx, cell_val in enumerate(row_vals):
+            h = _norm_header(cell_val)
+            if not h:
+                continue
+            for key, aliases in alias_map.items():
+                if h in aliases:
+                    col_map[key] = c_idx
+                    found_in_row = True
+        if found_in_row and ("ci" in col_map or "nombre" in col_map):
+            last_header_idx = r_idx
+
+    if last_header_idx < 0 or ("ci" not in col_map and "nombre" not in col_map):
+        yield {
+            "tipo": "error",
+            "error": "No se detectaron columnas válidas (CEDULA DE IDENTIDAD / CI y NOMBRE COMPLETO) en las primeras 15 filas.",
+        }
+        return
+
+    def _get(row: tuple, key: str) -> Any:
+        idx = col_map.get(key)
+        if idx is None or idx >= len(row):
+            return None
+        return row[idx]
+
+    # Filtrar filas válidas de estudiantes antes de procesar para saber el total exacto
+    candidate_rows: list[tuple[int, tuple]] = []
+    for r_idx in range(last_header_idx + 1, len(all_rows)):
+        row = all_rows[r_idx]
+        if not row or not any(v is not None for v in row):
+            continue
+        ci_val = _to_str_excel(_get(row, "ci"))
+        nom_val = _to_str_excel(_get(row, "nombre"))
+        reg_val = _to_str_excel(_get(row, "regimen")).upper()
+        if reg_val == "TOTAL" or nom_val.upper() == "TOTAL" or (not ci_val and not nom_val):
+            continue
+        candidate_rows.append((r_idx, row))
+
+    total_filas = len(candidate_rows)
+    yield {
+        "tipo": "inicio",
+        "total": total_filas,
+        "procesados": 0,
+        "porcentaje": 0,
+        "mensaje": f"Emparejando estudiantes contra base de datos ({total_filas} registros)...",
+    }
+
+    est_rows = db.execute(
+        text("SELECT id, TRIM(cedula_identidad) AS ci, nombre_completo FROM sgetecba.estudiantes WHERE eliminado_en IS NULL")
+    ).mappings().all()
+    est_by_ci: dict[str, tuple[int, str]] = {}
+    est_by_ci_digits: dict[str, tuple[int, str]] = {}
+    est_by_name: dict[str, tuple[int, str]] = {}
+    for er in est_rows:
+        eid = int(er["id"])
+        enom = str(er["nombre_completo"] or "").strip()
+        eci = _to_str_excel(er["ci"])
+        if eci:
+            est_by_ci[eci.upper()] = (eid, enom)
+            digits = "".join(ch for ch in eci if ch.isdigit())
+            if digits:
+                est_by_ci_digits[digits] = (eid, enom)
+        if enom:
+            est_by_name[_norm_name(enom)] = (eid, enom)
+
+    _ensure_deudas_historicas_schema(db)
+    if reemplazar:
+        db.execute(text("DELETE FROM sgetecba.deudas_historicas WHERE monto_pagado = 0"))
+
+    insertados = 0
+    emparejados = 0
+    sin_vincular = 0
+    con_deuda_count = 0
+    sin_deuda_count = 0
+    omitidos_sin_deuda = 0
+    total_monto = 0.0
+
+    insert_stmt = text("""
+        INSERT INTO sgetecba.deudas_historicas (
+            estudiante_id, nro, codigo_estudiante, ci, nombre_completo,
+            genero, telefono, correo, carrera, turno, estado_academico,
+            gestion, regimen, plan_pago, cantidad_materias,
+            deuda_pasada_2025, saldo_1_2026, saldo_2_2026,
+            observacion, monto_total, monto_pagado, saldo, estado_deuda
+        )
+        VALUES (
+            :eid, :nro, :cod, :ci, :nombre,
+            :genero, :tel, :correo, :carrera, :turno, :estado_acad,
+            :gestion, :regimen, :plan_pago, :cant_mat,
+            :d25, :s1, :s2,
+            :obs, :monto, 0, :monto, :estado_deuda
+        )
+    """)
+    batch: list[dict[str, Any]] = []
+
+    for idx_pos, (r_idx, row) in enumerate(candidate_rows, start=1):
+        ci_val = _to_str_excel(_get(row, "ci"))
+        nom_val = _to_str_excel(_get(row, "nombre"))
+        d25 = _to_num_excel(_get(row, "deuda_2025"))
+        s1 = _to_num_excel(_get(row, "saldo_1"))
+        s2 = _to_num_excel(_get(row, "saldo_2"))
+        tot_raw = _get(row, "total")
+        tot_val = _to_num_excel(tot_raw)
+        if (tot_raw is None or tot_val == 0.0) and (d25 != 0.0 or s1 != 0.0 or s2 != 0.0):
+            tot_val = round(d25 + s1 + s2, 2)
+
+        if solo_con_deuda and tot_val <= 0:
+            omitidos_sin_deuda += 1
+            if idx_pos % 25 == 0 or idx_pos == total_filas:
+                pct = round(idx_pos * 100 / total_filas) if total_filas > 0 else 100
+                yield {
+                    "tipo": "progreso",
+                    "procesados": idx_pos,
+                    "total": total_filas,
+                    "porcentaje": pct,
+                    "actual": nom_val or ci_val,
+                    "ci": ci_val,
+                }
+            continue
+
+        est_match = None
+        if ci_val:
+            est_match = est_by_ci.get(ci_val.upper())
+            if not est_match:
+                digits = "".join(ch for ch in ci_val if ch.isdigit())
+                if digits:
+                    est_match = est_by_ci_digits.get(digits)
+        if not est_match and nom_val:
+            est_match = est_by_name.get(_norm_name(nom_val))
+
+        est_id = est_match[0] if est_match else None
+        if est_id:
+            emparejados += 1
+        else:
+            sin_vincular += 1
+
+        if not nom_val and est_match:
+            nom_val = est_match[1]
+
+        obs_val = _to_str_excel(_get(row, "obs"))
+        mat_num = _to_num_excel(_get(row, "materias"))
+        mat_int = int(mat_num) if mat_num > 0 else None
+
+        if tot_val > 0:
+            con_deuda_count += 1
+            estado_deuda = "PENDIENTE"
+        else:
+            sin_deuda_count += 1
+            estado_deuda = "AL_DIA"
+
+        batch.append({
+            "eid": est_id,
+            "nro": (_to_str_excel(_get(row, "nro")) or str(idx_pos))[:30],
+            "cod": _to_str_excel(_get(row, "codigo"))[:60] or None,
+            "ci": (ci_val or f"SIN-CI-{r_idx + 1}")[:40],
+            "nombre": (nom_val or "—")[:200],
+            "genero": _to_str_excel(_get(row, "genero"))[:20] or None,
+            "tel": _to_str_excel(_get(row, "telefono"))[:40] or None,
+            "correo": _to_str_excel(_get(row, "correo"))[:150] or None,
+            "carrera": (_to_str_excel(_get(row, "carrera")) or "—")[:150],
+            "turno": _to_str_excel(_get(row, "turno"))[:40] or None,
+            "estado_acad": (_to_str_excel(_get(row, "estado")) or "INSCRITO").upper()[:40],
+            "gestion": (_to_str_excel(_get(row, "gestion")) or "—")[:40],
+            "regimen": _to_str_excel(_get(row, "regimen"))[:40] or None,
+            "plan_pago": _to_str_excel(_get(row, "plan_pago"))[:60] or None,
+            "cant_mat": mat_int,
+            "d25": d25,
+            "s1": s1,
+            "s2": s2,
+            "obs": obs_val,
+            "monto": tot_val,
+            "estado_deuda": estado_deuda,
+        })
+        insertados += 1
+        total_monto += tot_val
+
+        if len(batch) >= 25 or idx_pos == total_filas:
+            if batch:
+                db.execute(insert_stmt, batch)
+                batch.clear()
+            pct = round(idx_pos * 100 / total_filas) if total_filas > 0 else 100
+            yield {
+                "tipo": "progreso",
+                "procesados": idx_pos,
+                "total": total_filas,
+                "porcentaje": pct,
+                "actual": nom_val or ci_val,
+                "ci": ci_val,
+            }
+
+    if batch:
+        db.execute(insert_stmt, batch)
+        batch.clear()
+
+    db.commit()
+    yield {
+        "tipo": "fin",
+        "resultado": {
+            "ok": True,
+            "insertados": insertados,
+            "emparejados": emparejados,
+            "sin_vincular": sin_vincular,
+            "con_deuda": con_deuda_count,
+            "sin_deuda": sin_deuda_count,
+            "omitidos_sin_deuda": omitidos_sin_deuda,
+            "total_monto": round(total_monto, 2),
+        },
+    }
+
+
+@router.post("/deudas-historicas/importar-excel", status_code=status.HTTP_201_CREATED)
+async def importar_deudas_historicas_excel(
+    file: UploadFile = File(...),
+    solo_con_deuda: bool = Query(default=False),
+    reemplazar: bool = Query(default=True),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+):
+    """Importa el archivo .xlsx de deudas históricas."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="El archivo Excel está vacío.")
+
+    resultado_final = None
+    for ev in _procesar_deudas_historicas_stream(db, content, solo_con_deuda=solo_con_deuda, reemplazar=reemplazar):
+        if ev.get("tipo") == "error":
+            raise HTTPException(status_code=400, detail=ev.get("error", "Error al procesar Excel."))
+        if ev.get("tipo") == "fin":
+            resultado_final = ev.get("resultado")
+    return resultado_final or {"ok": False}
+
+
+@router.post("/deudas-historicas/importar-excel-progreso")
+async def importar_deudas_historicas_excel_progreso(
+    file: UploadFile = File(...),
+    solo_con_deuda: bool = Query(default=False),
+    reemplazar: bool = Query(default=True),
+    _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
+) -> StreamingResponse:
+    """Importa deudas históricas transmitiendo progreso en tiempo real (NDJSON)."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="El archivo Excel está vacío.")
+
+    def generador():
+        db = SessionLocal()
+        try:
+            for ev in _procesar_deudas_historicas_stream(
+                db, content, solo_con_deuda=solo_con_deuda, reemplazar=reemplazar
+            ):
+                yield json.dumps(ev, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            db.rollback()
+            yield json.dumps({"tipo": "error", "error": f"Error general al importar: {exc}"}, ensure_ascii=False) + "\n"
+        finally:
+            db.close()
+
+    return StreamingResponse(
+        generador(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/deudas-historicas/importar", status_code=status.HTTP_201_CREATED)
@@ -6917,25 +7267,54 @@ def pagar_deuda_historica(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ):
+    _ensure_deudas_historicas_schema(db)
     row = db.execute(
-        text("SELECT id, monto_total, monto_pagado, saldo FROM sgetecba.deudas_historicas WHERE id = :id"),
+        text("""
+            SELECT id, monto_total, monto_pagado, COALESCE(monto_pagado_directo, 0) AS monto_pagado_directo, saldo
+            FROM sgetecba.deudas_historicas WHERE id = :id
+        """),
         {"id": deuda_id},
     ).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Deuda histórica no encontrada.")
+    plan_vinculado = db.execute(
+        text("""
+            SELECT ppe.id
+            FROM sgetecba.plan_pago_items ppi
+            JOIN sgetecba.planes_pago_estudiante ppe ON ppe.id = ppi.plan_id
+            WHERE ppi.deuda_historica_id = :id AND ppe.eliminado_en IS NULL
+            ORDER BY ppe.id DESC LIMIT 1
+        """),
+        {"id": deuda_id},
+    ).scalar()
+    if plan_vinculado:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Esta deuda ya está incluida en el Plan de Pagos N° {plan_vinculado}. Registrá el cobro desde ese plan.",
+        )
     saldo_actual = float(row["saldo"] or 0)
+    if saldo_actual <= 0.01:
+        raise HTTPException(status_code=400, detail="Esta deuda histórica ya está completamente pagada.")
     pago = min(float(payload.monto), saldo_actual)
-    nuevo_pagado = float(row["monto_pagado"] or 0) + pago
-    nuevo_saldo = max(0.0, float(row["monto_total"] or 0) - nuevo_pagado)
-    nuevo_estado = "PAGADO" if nuevo_saldo <= 0.01 else "PENDIENTE"
+    base_directo = max(float(row["monto_pagado_directo"] or 0), float(row["monto_pagado"] or 0))
     db.execute(
         text("""
             UPDATE sgetecba.deudas_historicas
-            SET monto_pagado = :pagado, saldo = :saldo, estado_deuda = :estado, actualizado_en = NOW()
+            SET monto_pagado_directo = :directo, actualizado_en = NOW()
             WHERE id = :id
         """),
-        {"pagado": nuevo_pagado, "saldo": nuevo_saldo, "estado": nuevo_estado, "id": deuda_id},
+        {"directo": base_directo + pago, "id": deuda_id},
     )
+    _sync_deudas_historicas(db, [deuda_id])
+    upd = db.execute(
+        text("SELECT saldo, estado_deuda, monto_pagado FROM sgetecba.deudas_historicas WHERE id = :id"),
+        {"id": deuda_id},
+    ).mappings().first()
     db.commit()
-    return {"ok": True, "saldo": nuevo_saldo, "estado_deuda": nuevo_estado}
+    return {
+        "ok": True,
+        "saldo": float(upd["saldo"] or 0) if upd else 0.0,
+        "monto_pagado": float(upd["monto_pagado"] or 0) if upd else 0.0,
+        "estado_deuda": upd["estado_deuda"] if upd else "PENDIENTE",
+    }
 

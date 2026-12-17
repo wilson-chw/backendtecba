@@ -1552,6 +1552,26 @@ def limpiar_todas_matriculaciones(
     db.execute(text("DELETE FROM sgetecba.pagos_estudiante"))
     db.execute(text("DELETE FROM sgetecba.plan_pago_items"))
     db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante"))
+    if db.execute(text("SELECT to_regclass('sgetecba.deudas_historicas')")).scalar():
+        db.execute(text("""
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'sgetecba' AND table_name = 'deudas_historicas' AND column_name = 'monto_pagado_directo'
+                ) THEN
+                    UPDATE sgetecba.deudas_historicas
+                    SET monto_pagado = LEAST(COALESCE(monto_total, 0), COALESCE(monto_pagado_directo, 0)),
+                        saldo = GREATEST(0.0, COALESCE(monto_total, 0) - COALESCE(monto_pagado_directo, 0)),
+                        estado_deuda = CASE
+                            WHEN COALESCE(monto_total, 0) <= 0 THEN 'AL_DIA'
+                            WHEN GREATEST(0.0, COALESCE(monto_total, 0) - COALESCE(monto_pagado_directo, 0)) <= 0.01 THEN 'PAGADO'
+                            ELSE 'PENDIENTE'
+                        END,
+                        actualizado_en = NOW();
+                END IF;
+            END $$;
+        """))
     db.execute(text("DELETE FROM sgetecba.faltas"))
     db.execute(text("DELETE FROM sgetecba.calificaciones"))
     db.execute(text("DELETE FROM sgetecba.detalle_asistencia"))
