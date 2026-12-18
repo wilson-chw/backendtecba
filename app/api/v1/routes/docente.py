@@ -122,6 +122,11 @@ def mis_estudiantes(
         JOIN sgetecba.inscripciones i ON i.estudiante_id = e.id
             AND i.eliminado_en IS NULL AND i.activo = true
         JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+            AND oa.eliminado_en IS NULL
+        JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+            AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
         JOIN sgetecba.asignaciones_docente ad ON ad.oferta_asignatura_id = oa.id
             AND ad.docente_id = :docente_id
             AND ad.activo = true AND ad.eliminado_en IS NULL

@@ -76,8 +76,10 @@ def get_mis_asignaturas(db: Session, usuario_id: int) -> list[AsignaturaDocente]
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
             AND c.eliminado_en IS NULL
         LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
-        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+        JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
             AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
         LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
         LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
         LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
@@ -144,6 +146,12 @@ def get_estudiantes_de_oferta(db: Session, usuario_id: int, oferta_id: int) -> D
     asignacion = db.execute(text("""
         SELECT ad.id
         FROM sgetecba.asignaciones_docente ad
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = ad.oferta_asignatura_id
+            AND oa.eliminado_en IS NULL
+        JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+            AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
         WHERE ad.docente_id = :docente_id
           AND ad.oferta_asignatura_id = :oferta_id
           AND ad.activo = true
@@ -173,7 +181,10 @@ def get_estudiantes_de_oferta(db: Session, usuario_id: int, oferta_id: int) -> D
         JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
         LEFT JOIN sgetecba.facultades f ON f.id = c.facultad_id
-        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+        JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+            AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
         LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
         LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
         LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
@@ -489,6 +500,11 @@ def get_horario_docente(db: Session, usuario_id: int) -> list[HorarioOfertaOut]:
         SELECT ad.id, ad.oferta_asignatura_id, a.nombre, COALESCE(c.nombre, 'Curso libre')
         FROM sgetecba.asignaciones_docente ad
         JOIN sgetecba.ofertas_asignaturas oa ON oa.id = ad.oferta_asignatura_id
+            AND oa.eliminado_en IS NULL
+        JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+            AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
         JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
         WHERE ad.docente_id = :did AND ad.activo = true AND ad.eliminado_en IS NULL
@@ -581,6 +597,8 @@ def get_ofertas_disponibles(db: Session, usuario_id: int) -> list[OfertaDisponib
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id AND c.eliminado_en IS NULL
         JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
             AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
         LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
         LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
         LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
@@ -601,8 +619,13 @@ def asignarse_a_oferta(db: Session, usuario_id: int, oferta_asignatura_id: int) 
     docente_id = _get_docente_id(db, usuario_id)
 
     oferta = db.execute(text("""
-        SELECT 1 FROM sgetecba.ofertas_asignaturas
-        WHERE id = :oid AND activo = true AND eliminado_en IS NULL
+        SELECT 1
+        FROM sgetecba.ofertas_asignaturas oa
+        JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+            AND pa.eliminado_en IS NULL
+            AND pa.actual = true
+            AND pa.activo = true
+        WHERE oa.id = :oid AND oa.activo = true AND oa.eliminado_en IS NULL
     """), {"oid": oferta_asignatura_id}).first()
 
     if not oferta:

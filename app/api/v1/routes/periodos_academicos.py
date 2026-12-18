@@ -412,6 +412,29 @@ def obtener_resumen_cierre_periodo(
     }
 
 
+@router.get("/{periodo_id}/reporte-rendimiento-pdf")
+def descargar_reporte_rendimiento_pdf(
+    periodo_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+):
+    """Genera y descarga el informe de rendimiento académico por carrera, turno, grupo y materia."""
+    from app.services.rendimiento_academico_service import obtener_datos_rendimiento_periodo
+    from app.services.reporte_rendimiento_academico_pdf import generar_reporte_rendimiento_academico_pdf
+
+    datos = obtener_datos_rendimiento_periodo(db, periodo_id)
+    codigo = str(datos["periodo"].get("codigo") or f"P{periodo_id}").replace(" ", "_")
+    pdf_bytes = generar_reporte_rendimiento_academico_pdf(datos)
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"inline; filename=Reporte_Rendimiento_Academico_{codigo}.pdf"
+        },
+    )
+
+
 @router.get("/{periodo_id}/reporte-cierre-pdf")
 def descargar_reporte_cierre_pdf(
     periodo_id: int,

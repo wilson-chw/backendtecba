@@ -361,6 +361,278 @@ def carreras_por_estudiante(
     return [dict(r) for r in rows]
 
 
+@router.get("/estudiantes/{estudiante_id}/ficha-matricula")
+def ficha_matricula_estudiante(
+    estudiante_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
+) -> dict:
+    """Devuelve condición de beca y el historial académico del estudiante agrupado por gestión y carrera."""
+    from app.services.rendimiento_academico_service import calcular_aprobado
+
+    est = db.execute(text("""
+        SELECT e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
+               e.carrera_id, c.nombre AS carrera_nombre,
+               ee.codigo AS estado_codigo, ee.nombre AS estado_estudiante
+        FROM sgetecba.estudiantes e
+        LEFT JOIN sgetecba.carreras c ON c.id = e.carrera_id
+        LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+        WHERE e.id = :eid AND e.eliminado_en IS NULL
+    """), {"eid": estudiante_id}).mappings().first()
+    if not est:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
+
+    beca_row = db.execute(text("""
+        SELECT be.id, be.tipo_beca_id, tb.nombre AS tipo_beca_nombre,
+               tb.codigo AS tipo_beca_codigo,
+               COALESCE(
+                   be.condicion,
+                   CASE tb.codigo
+                       WHEN 'SOCIAL_GOBIERNO' THEN 'BECADO'
+                       WHEN 'INSTITUCIONAL' THEN 'BECADO_INSTITUCIONAL'
+                       ELSE 'BECADO'
+                   END
+               ) AS condicion,
+               COALESCE(be.porcentaje_real, tb.porcentaje_descuento, 0) AS porcentaje_real,
+               be.carrera_id, c.nombre AS carrera_nombre,
+               be.periodo_academico_id, pa.nombre AS periodo_nombre,
+               be.observacion, be.documento_pendiente,
+               be.documento_url, be.carta_respaldo_url, be.version, be.creado_en,
+               EXISTS (
+                   SELECT 1 FROM sgetecba.beca_aplicaciones ba WHERE ba.beca_id = be.id
+               ) AS aplicada_en_plan
+        FROM sgetecba.becas_estudiante be
+        JOIN sgetecba.tipos_beca tb ON tb.id = be.tipo_beca_id
+        LEFT JOIN sgetecba.carreras c ON c.id = be.carrera_id
+        LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = be.periodo_academico_id
+        WHERE be.estudiante_id = :eid AND be.activo = true AND be.eliminado_en IS NULL
+        ORDER BY be.creado_en DESC NULLS LAST, be.id DESC
+        LIMIT 1
+    """), {"eid": estudiante_id}).mappings().first()
+
+    beca = None
+    if beca_row:
+        documento_url = beca_row.get("carta_respaldo_url") or beca_row.get("documento_url")
+        beca = {
+            "id": int(beca_row["id"]),
+            "tipo_beca_id": int(beca_row["tipo_beca_id"]),
+            "tipo_beca_nombre": beca_row["tipo_beca_nombre"],
+            "tipo_beca_codigo": beca_row.get("tipo_beca_codigo"),
+            "condicion": beca_row.get("condicion") or "BECADO",
+            "porcentaje_real": float(beca_row.get("porcentaje_real") or 0),
+            "carrera_id": beca_row.get("carrera_id"),
+            "carrera_nombre": beca_row.get("carrera_nombre"),
+            "periodo_academico_id": beca_row.get("periodo_academico_id"),
+            "periodo_nombre": beca_row.get("periodo_nombre"),
+            "observacion": beca_row.get("observacion"),
+            "documento_url": documento_url,
+            "carta_respaldo_url": beca_row.get("carta_respaldo_url"),
+            "documento_pendiente": bool(beca_row.get("documento_pendiente")),
+            "version": int(beca_row.get("version") or 1),
+            "creado_en": str(beca_row["creado_en"]) if beca_row.get("creado_en") else None,
+            "aplicada_en_plan": bool(beca_row.get("aplicada_en_plan")),
+        }
+
+    tiene_desglose = bool(
+        db.execute(text("SELECT to_regclass('sgetecba.desglose_notas') IS NOT NULL")).scalar()
+    )
+    if tiene_desglose:
+        join_desglose = """
+            LEFT JOIN sgetecba.desglose_notas dn
+                ON dn.oferta_asignatura_id = oa.id
+               AND dn.estudiante_id = i.estudiante_id
+        """
+        nota_desglose_sql = "dn.nota_final"
+    else:
+        join_desglose = ""
+        nota_desglose_sql = "NULL::double precision"
+
+    rows = db.execute(text(f"""
+        SELECT
+            i.id                                         AS inscripcion_id,
+            oa.id                                        AS oferta_asignatura_id,
+            oa.periodo_academico_id                      AS periodo_id,
+            COALESCE(pa.codigo, '')                      AS periodo_codigo,
+            COALESCE(pa.nombre, 'Sin Período')           AS periodo_nombre,
+            COALESCE(pa.activo, false)                   AS periodo_activo,
+            COALESCE(pa.actual, false)                   AS periodo_actual,
+            pa.fecha_inicio                              AS fecha_inicio,
+            pa.fecha_fin                                 AS fecha_fin,
+            oa.carrera_id                                AS carrera_id,
+            COALESCE(c.nombre, 'Sin Carrera')            AS carrera_nombre,
+            a.id                                         AS asignatura_id,
+            COALESCE(a.codigo, '')                       AS asignatura_codigo,
+            COALESCE(a.nombre, 'Sin Asignatura')         AS asignatura_nombre,
+            COALESCE(na.nombre, '')                      AS nivel_nombre,
+            COALESCE(t.nombre, '')                       AS turno_nombre,
+            COALESCE(g.codigo, g.nombre, '')             AS grupo_codigo,
+            {nota_desglose_sql}                          AS nota_desglose,
+            cal.valor                                    AS nota_calificacion,
+            cal.tipo_nota                                AS tipo_calificacion
+        FROM sgetecba.inscripciones i
+        JOIN sgetecba.ofertas_asignaturas oa
+            ON oa.id = i.oferta_asignatura_id AND oa.eliminado_en IS NULL
+        JOIN sgetecba.asignaturas a
+            ON a.id = oa.asignatura_id
+        LEFT JOIN sgetecba.periodos_academicos pa
+            ON pa.id = oa.periodo_academico_id AND pa.eliminado_en IS NULL
+        LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
+        LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+        LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
+        {join_desglose}
+        LEFT JOIN LATERAL (
+            SELECT c2.valor, c2.tipo_nota
+            FROM sgetecba.calificaciones c2
+            WHERE c2.inscripcion_id = i.id
+              AND c2.eliminado_en IS NULL
+              AND c2.activo = true
+              AND UPPER(c2.tipo_nota) IN ('FINAL', 'RECUPERATORIO', 'HABILITACION')
+            ORDER BY
+                CASE WHEN c2.aprobado IS TRUE THEN 0 ELSE 1 END,
+                CASE UPPER(c2.tipo_nota)
+                    WHEN 'HABILITACION' THEN 0
+                    WHEN 'RECUPERATORIO' THEN 1
+                    ELSE 2
+                END,
+                c2.id DESC
+            LIMIT 1
+        ) cal ON TRUE
+        WHERE i.estudiante_id = :eid
+          AND i.eliminado_en IS NULL
+        ORDER BY pa.fecha_inicio DESC NULLS LAST, oa.periodo_academico_id DESC,
+                 c.nombre, na.id NULLS LAST, a.nombre
+    """), {"eid": estudiante_id}).mappings().all()
+
+    def _resumen(materias: list[dict]) -> dict:
+        total = len(materias)
+        con_nota = [m for m in materias if m["nota_final"] is not None]
+        aprobadas = sum(1 for m in materias if m["aprobado"] is True)
+        reprobadas = sum(1 for m in materias if m["aprobado"] is False)
+        notas = [float(m["nota_final"]) for m in con_nota]
+        promedio = round(sum(notas) / len(notas), 1) if notas else None
+        if total == 0:
+            estado = "SIN_MATERIAS"
+        elif reprobadas > 0:
+            estado = "CON_REPROBADAS"
+        elif len(con_nota) < total:
+            estado = "CON_PENDIENTES"
+        else:
+            estado = "APROBO_TODAS"
+        return {
+            "total_materias": total,
+            "con_nota": len(con_nota),
+            "aprobadas": aprobadas,
+            "reprobadas": reprobadas,
+            "sin_nota": total - len(con_nota),
+            "promedio": promedio,
+            "estado_gestion": estado,
+        }
+
+    periodos_map: dict[int, dict] = {}
+    for r in rows:
+        carrera_nombre = r["carrera_nombre"] or "Sin Carrera"
+        asignatura_nombre = r["asignatura_nombre"] or "Sin Asignatura"
+        nota_raw = (
+            r["nota_calificacion"]
+            if r["nota_calificacion"] is not None
+            else r["nota_desglose"]
+        )
+        nota = float(nota_raw) if nota_raw is not None else None
+        if nota is not None:
+            aprobado = calcular_aprobado(nota, carrera_nombre, asignatura_nombre)
+            estado = "APROBADO" if aprobado else "REPROBADO"
+            tipo_nota = (
+                r["tipo_calificacion"]
+                if r["nota_calificacion"] is not None
+                else "DESGLOSE"
+            )
+        else:
+            aprobado = None
+            estado = "SIN NOTA"
+            tipo_nota = None
+
+        materia = {
+            "inscripcion_id": int(r["inscripcion_id"]),
+            "oferta_asignatura_id": int(r["oferta_asignatura_id"]),
+            "asignatura_id": int(r["asignatura_id"]),
+            "asignatura_codigo": (r["asignatura_codigo"] or "").strip(),
+            "asignatura_nombre": asignatura_nombre,
+            "nivel_nombre": (r["nivel_nombre"] or "").strip(),
+            "turno_nombre": (r["turno_nombre"] or "").strip(),
+            "grupo_codigo": (r["grupo_codigo"] or "").strip(),
+            "nota_final": nota,
+            "tipo_nota": tipo_nota,
+            "aprobado": aprobado,
+            "estado": estado,
+        }
+
+        pid = int(r["periodo_id"]) if r["periodo_id"] is not None else 0
+        if pid not in periodos_map:
+            fi = r["fecha_inicio"]
+            ff = r["fecha_fin"]
+            periodos_map[pid] = {
+                "periodo_id": pid,
+                "periodo_codigo": (r["periodo_codigo"] or "").strip(),
+                "periodo_nombre": r["periodo_nombre"] or "Sin Período",
+                "periodo_activo": bool(r["periodo_activo"]),
+                "periodo_actual": bool(r["periodo_actual"]),
+                "fecha_inicio": str(fi) if fi else None,
+                "fecha_fin": str(ff) if ff else None,
+                "carreras_map": {},
+            }
+        gestion = periodos_map[pid]
+
+        cid = r["carrera_id"] if r["carrera_id"] is not None else 0
+        if cid not in gestion["carreras_map"]:
+            gestion["carreras_map"][cid] = {
+                "carrera_id": r["carrera_id"],
+                "carrera_nombre": carrera_nombre,
+                "materias": [],
+            }
+        gestion["carreras_map"][cid]["materias"].append(materia)
+
+    gestiones: list[dict] = []
+    for gestion in periodos_map.values():
+        carreras_map = gestion.pop("carreras_map")
+        carreras = []
+        todas_materias: list[dict] = []
+        for car in carreras_map.values():
+            car["materias"].sort(
+                key=lambda m: (m["asignatura_codigo"] or "ZZZZ", m["asignatura_nombre"])
+            )
+            car["resumen"] = _resumen(car["materias"])
+            todas_materias.extend(car["materias"])
+            carreras.append(car)
+        carreras.sort(key=lambda c: (c["carrera_nombre"] or ""))
+        gestion["carreras"] = carreras
+        gestion["resumen"] = _resumen(todas_materias)
+        gestiones.append(gestion)
+
+    gestiones.sort(
+        key=lambda g: (g["fecha_inicio"] or "", g["periodo_id"]),
+        reverse=True,
+    )
+
+    return {
+        "estudiante": {
+            "id": int(est["id"]),
+            "nombre_completo": est["nombre_completo"],
+            "cedula_identidad": est.get("cedula_identidad"),
+            "codigo_estudiante": est.get("codigo_estudiante"),
+            "carrera_id": est.get("carrera_id"),
+            "carrera_nombre": est.get("carrera_nombre"),
+            "estado_codigo": est.get("estado_codigo"),
+            "estado_estudiante": est.get("estado_estudiante"),
+        },
+        "es_becado": beca is not None,
+        "condicion": "BECADO" if beca is not None else "REGULAR",
+        "beca": beca,
+        "gestiones": gestiones,
+        "total_gestiones": len(gestiones),
+    }
+
+
 @router.get("/catalogos/carreras-activas")
 def carreras_activas(
     db: Session = Depends(get_db),

@@ -3093,6 +3093,7 @@ async def upload_beca_activa_documento(
 @router.delete("/{estudiante_id}/beca-activa", status_code=status.HTTP_204_NO_CONTENT)
 def delete_beca_activa(
     estudiante_id: int,
+    forzar: bool = Query(default=False),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
 ) -> None:
@@ -3106,12 +3107,21 @@ def delete_beca_activa(
         """),
         {"eid": estudiante_id},
     ).first()
-    if aplicada:
+    if aplicada and not forzar:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="La beca ya tiene cobertura aplicada en un plan y no puede eliminarse. Cargá una nueva carta desde Caja.",
         )
-    db.execute(text("UPDATE sgetecba.becas_estudiante SET activo = false, eliminado_en = NOW() WHERE estudiante_id = :eid AND activo = true AND eliminado_en IS NULL"), {"eid": estudiante_id})
+    # Al finalizar/revocar la condición, los descuentos ya aplicados en planes
+    # anteriores quedan respaldados en beca_aplicaciones y no se recalculan.
+    db.execute(
+        text("""
+            UPDATE sgetecba.becas_estudiante
+            SET activo = false, eliminado_en = NOW(), actualizado_en = NOW()
+            WHERE estudiante_id = :eid AND activo = true AND eliminado_en IS NULL
+        """),
+        {"eid": estudiante_id},
+    )
     db.commit()
 
 
