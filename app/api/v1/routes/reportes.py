@@ -1237,6 +1237,7 @@ def reporte_padron_estudiantes(
     estado_estudiante_id: int | None = Query(default=None),
     genero_id: int | None = Query(default=None),
     activo: bool | None = Query(default=None),
+    ci_duplicado: bool | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ) -> Response:
@@ -1254,6 +1255,16 @@ def reporte_padron_estudiantes(
     if activo is not None:
         filters.append("e.activo = :activo")
         params["activo"] = activo
+    if ci_duplicado is True:
+        filters.append("""(
+            e.cedula_identidad IN (
+                SELECT cedula_identidad
+                FROM sgetecba.estudiantes
+                WHERE cedula_identidad IS NOT NULL AND TRIM(cedula_identidad) <> '' AND eliminado_en IS NULL
+                GROUP BY cedula_identidad
+                HAVING COUNT(*) > 1
+            )
+        )""")
 
     where_sql = " AND ".join(filters)
     rows = db.execute(

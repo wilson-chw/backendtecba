@@ -287,11 +287,29 @@ def descargar_formato_estudiantes(
 
 @router.get("/exportar-excel")
 def exportar_estudiantes(
+    search: str | None = Query(default=None),
+    estado_estudiante_id: int | None = Query(default=None),
+    genero_id: int | None = Query(default=None),
+    activo: bool | None = Query(default=None),
+    registrado_por_id: int | None = Query(default=None),
+    ci_duplicado: bool | None = Query(default=None),
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
+    current_user: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
 ) -> Response:
-    """Exporta todos los estudiantes registrados con sus datos completos."""
-    contenido = exportar_estudiantes_excel(db)
+    """Exporta los estudiantes registrados aplicando los filtros de la vista."""
+    filtro_registrador = registrado_por_id
+    if current_user.get("role_code") == ROLE_MKT:
+        filtro_registrador = current_user["user_id"]
+
+    contenido = exportar_estudiantes_excel(
+        db,
+        search=search,
+        estado_estudiante_id=estado_estudiante_id,
+        genero_id=genero_id,
+        activo=activo,
+        registrado_por_id=filtro_registrador,
+        ci_duplicado=ci_duplicado,
+    )
     fecha = date.today().strftime("%Y%m%d")
     return Response(
         content=contenido,

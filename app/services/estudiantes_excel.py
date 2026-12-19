@@ -392,9 +392,57 @@ def generar_plantilla_estudiantes(db: Session) -> bytes:
     return _save_workbook(wb)
 
 
-def exportar_estudiantes_excel(db: Session) -> bytes:
+def exportar_estudiantes_excel(
+    db: Session,
+    search: str | None = None,
+    estado_estudiante_id: int | None = None,
+    genero_id: int | None = None,
+    activo: bool | None = None,
+    registrado_por_id: int | None = None,
+    ci_duplicado: bool | None = None,
+) -> bytes:
+    filters = ["e.eliminado_en IS NULL"]
+    params: dict[str, Any] = {}
+
+    search_value = search.strip() if search else ""
+    if search_value:
+        params["search"] = f"%{search_value}%"
+        filters.append(
+            """(
+                COALESCE(e.nombre_completo, '') ILIKE :search
+                OR COALESCE(e.nombres, '') ILIKE :search
+                OR COALESCE(e.apellido_paterno, '') ILIKE :search
+                OR COALESCE(e.apellido_materno, '') ILIKE :search
+                OR COALESCE(e.cedula_identidad, '') ILIKE :search
+            )"""
+        )
+    if estado_estudiante_id is not None:
+        filters.append("e.estado_estudiante_id = :estado_estudiante_id")
+        params["estado_estudiante_id"] = estado_estudiante_id
+    if genero_id is not None:
+        filters.append("e.genero_id = :genero_id")
+        params["genero_id"] = genero_id
+    if activo is not None:
+        filters.append("e.activo = :activo")
+        params["activo"] = activo
+    if registrado_por_id is not None:
+        filters.append("e.registrado_por_id = :registrado_por_id")
+        params["registrado_por_id"] = registrado_por_id
+    if ci_duplicado is True:
+        filters.append("""(
+            e.cedula_identidad IN (
+                SELECT cedula_identidad
+                FROM sgetecba.estudiantes
+                WHERE cedula_identidad IS NOT NULL AND TRIM(cedula_identidad) <> '' AND eliminado_en IS NULL
+                GROUP BY cedula_identidad
+                HAVING COUNT(*) > 1
+            )
+        )""")
+
+    where_sql = " AND ".join(filters)
+
     rows = db.execute(
-        text("""
+        text(f"""
             SELECT
                 e.codigo_estudiante,
                 e.cedula_identidad,
@@ -445,9 +493,10 @@ def exportar_estudiantes_excel(db: Session) -> bytes:
             LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = e.periodo_ingreso_id
             LEFT JOIN sgetecba.planes_pago pp ON pp.id = e.plan_pago_id
             LEFT JOIN sgetecba.usuarios u ON u.id = e.registrado_por_id
-            WHERE e.eliminado_en IS NULL
+            WHERE {where_sql}
             ORDER BY e.nombre_completo, e.id
-        """)
+        """),
+        params,
     ).mappings().all()
 
     wb = Workbook()

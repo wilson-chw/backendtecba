@@ -26,6 +26,7 @@ from app.api.v1.routes import (
     matriculas,
     niveles_academicos,
     oferta_asignaturas,
+    panel_alumnos,
     parametros_institucionales,
     pensum,
     periodos_academicos,
@@ -77,4 +78,5 @@ api_router.include_router(parametros_institucionales.router,  prefix="/parametro
 api_router.include_router(cajera.router,                      prefix="/cajera",                      tags=["Cajera"])
 api_router.include_router(notas_finales.router,               prefix="/notas-finales",               tags=["NotasFinales"])
 api_router.include_router(control_entregas.router,            prefix="/control-entregas",            tags=["ControlEntregas"])
+api_router.include_router(panel_alumnos.router,               prefix="/panel-alumnos",               tags=["PanelAlumnos"])
 api_router.include_router(aulas.router)
