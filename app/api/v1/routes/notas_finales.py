@@ -21,6 +21,10 @@ def listar_notas_finales(
     gestion: Optional[str] = Query(default=None),
     estado: Optional[str] = Query(default=None),
     solo_sin_emparejar: bool = Query(default=False),
+    emparejamiento: Optional[str] = Query(
+        default=None,
+        description="EMPAREJADOS | SIN_EMPAREJAR | SIN_ESTUDIANTE | SIN_ASIGNATURA",
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -57,8 +61,15 @@ def listar_notas_finales(
     if estado and estado.strip():
         where.append("nf.estado = :estado")
         params["estado"] = estado.strip().upper()
-    if solo_sin_emparejar:
+    emp_mode = (emparejamiento or "").strip().upper()
+    if emp_mode == "EMPAREJADOS":
+        where.append("(nf.estudiante_id IS NOT NULL AND nf.asignatura_id IS NOT NULL)")
+    elif emp_mode == "SIN_EMPAREJAR" or solo_sin_emparejar:
         where.append("(nf.estudiante_id IS NULL OR nf.asignatura_id IS NULL)")
+    elif emp_mode == "SIN_ESTUDIANTE":
+        where.append("nf.estudiante_id IS NULL")
+    elif emp_mode == "SIN_ASIGNATURA":
+        where.append("nf.asignatura_id IS NULL")
 
     where_sql = " AND ".join(where)
     total_filtrado = db.execute(

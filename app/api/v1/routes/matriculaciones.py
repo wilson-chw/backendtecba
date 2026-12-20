@@ -1812,48 +1812,52 @@ def limpiar_todas_matriculaciones(
             (SELECT COUNT(*) FROM sgetecba.inscripciones) AS total_inscripciones,
             (SELECT COUNT(*) FROM sgetecba.matriculaciones) AS total_matriculaciones,
             (SELECT COUNT(*) FROM sgetecba.detalle_asistencia) AS total_detalle_asistencia,
-            (SELECT COUNT(*) FROM sgetecba.estudiante_carreras) AS total_estudiante_carreras
+            (SELECT COUNT(*) FROM sgetecba.estudiante_carreras) AS total_estudiante_carreras,
+            (SELECT COUNT(*) FROM sgetecba.notas_finales) AS total_notas_finales,
+            (SELECT COUNT(*) FROM sgetecba.sesiones_asistencia) AS total_sesiones_asistencia
     """)).mappings().first()
 
-    # Borrar en orden de dependencias (hijos primero). faltas y calificaciones
-    # tienen FK RESTRICT contra inscripciones, así que deben salir antes.
-    # También limpiamos planes de pago vinculados para evitar colisión en ux_plan_pago_activo
-    # cuando ON DELETE SET NULL intenta dejar múltiples planes con matriculacion_id = NULL.
+    # Borrar en orden de dependencias (hijos primero).
+    # Se limpian todos los datos operativos (matrículas, notas, asistencias, caja,
+    # deudas históricas, becas, licencias, abandonos, plazos y logs), conservando
+    # fichas de estudiantes, usuarios, roles, docentes, períodos, horarios, ofertas,
+    # malla curricular, catálogos y tarifarios.
     db.execute(text("DELETE FROM sgetecba.descuentos_plan"))
     db.execute(text("DELETE FROM sgetecba.beca_aplicaciones"))
     db.execute(text("DELETE FROM sgetecba.pagos_estudiante"))
     db.execute(text("DELETE FROM sgetecba.plan_pago_items"))
     db.execute(text("DELETE FROM sgetecba.planes_pago_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.becas_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.cierres_gestion_caja"))
+    db.execute(text("DELETE FROM sgetecba.turnos_caja"))
     if db.execute(text("SELECT to_regclass('sgetecba.deudas_historicas')")).scalar():
-        db.execute(text("""
-            DO $$
-            BEGIN
-                IF EXISTS (
-                    SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'sgetecba' AND table_name = 'deudas_historicas' AND column_name = 'monto_pagado_directo'
-                ) THEN
-                    UPDATE sgetecba.deudas_historicas
-                    SET monto_pagado = LEAST(COALESCE(monto_total, 0), COALESCE(monto_pagado_directo, 0)),
-                        saldo = GREATEST(0.0, COALESCE(monto_total, 0) - COALESCE(monto_pagado_directo, 0)),
-                        estado_deuda = CASE
-                            WHEN COALESCE(monto_total, 0) <= 0 THEN 'AL_DIA'
-                            WHEN GREATEST(0.0, COALESCE(monto_total, 0) - COALESCE(monto_pagado_directo, 0)) <= 0.01 THEN 'PAGADO'
-                            ELSE 'PENDIENTE'
-                        END,
-                        actualizado_en = NOW();
-                END IF;
-            END $$;
-        """))
-    db.execute(text("DELETE FROM sgetecba.faltas"))
+        db.execute(text("DELETE FROM sgetecba.deudas_historicas"))
+    if db.execute(text("SELECT to_regclass('sgetecba.desglose_notas')")).scalar():
+        db.execute(text("DELETE FROM sgetecba.desglose_notas"))
     db.execute(text("DELETE FROM sgetecba.calificaciones"))
+    db.execute(text("DELETE FROM sgetecba.notas_finales"))
+    db.execute(text("DELETE FROM sgetecba.faltas"))
     db.execute(text("DELETE FROM sgetecba.detalle_asistencia"))
+    db.execute(text("DELETE FROM sgetecba.sesiones_asistencia"))
+    db.execute(text("DELETE FROM sgetecba.abandonos_estudiantes"))
+    db.execute(text("DELETE FROM sgetecba.licencias_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.licencias_estudiantes"))
+    db.execute(text("DELETE FROM sgetecba.historial_estados_estudiante"))
+    if db.execute(text("SELECT to_regclass('sgetecba.plazos_entrega_docente')")).scalar():
+        db.execute(text("DELETE FROM sgetecba.plazos_entrega_docente"))
     db.execute(text("DELETE FROM sgetecba.inscripciones"))
     db.execute(text("DELETE FROM sgetecba.matriculaciones"))
 
-    # La carrera histórica del estudiante vive en estudiante_carreras y también
-    # queda denormalizada en estudiantes.carrera_id. Si no se limpian ambas,
-    # la ficha y otros paneles siguen mostrando Rayos X / Fisioterapia, etc.
+    # Limpiar historial de carreras/facultades asignadas y lotes de staging
     db.execute(text("DELETE FROM sgetecba.estudiante_carreras"))
+    db.execute(text("DELETE FROM sgetecba.estudiante_facultades"))
+    db.execute(text("DELETE FROM sgetecba.errores_importacion"))
+    db.execute(text("DELETE FROM sgetecba.conflictos_datos"))
+    db.execute(text("DELETE FROM sgetecba.archivos_importacion"))
+    db.execute(text("DELETE FROM sgetecba.staging_estudiantes_unificados"))
+    db.execute(text("DELETE FROM sgetecba.lotes_importacion"))
+    db.execute(text("DELETE FROM sgetecba.mapa_fuentes_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.auditoria_logs"))
     estudiantes_actualizados = db.execute(text("""
         UPDATE sgetecba.estudiantes
         SET carrera_id = NULL,
@@ -1864,8 +1868,9 @@ def limpiar_todas_matriculaciones(
             anio_pensum = NULL,
             fecha_inscripcion = NULL,
             estado_estudiante_id = CASE
-                WHEN estado_estudiante_id = (
-                    SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INSCRITO' LIMIT 1
+                WHEN estado_estudiante_id IN (
+                    SELECT id FROM sgetecba.estados_estudiante
+                    WHERE codigo IN ('INSCRITO', 'PREINSCRITO', 'LICENCIA', 'CONGELADO')
                 ) THEN (
                     SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INTERESADO' LIMIT 1
                 )
@@ -1881,8 +1886,9 @@ def limpiar_todas_matriculaciones(
               OR plan_pago_id IS NOT NULL
               OR anio_pensum IS NOT NULL
               OR fecha_inscripcion IS NOT NULL
-              OR estado_estudiante_id = (
-                  SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INSCRITO' LIMIT 1
+              OR estado_estudiante_id IN (
+                  SELECT id FROM sgetecba.estados_estudiante
+                  WHERE codigo IN ('INSCRITO', 'PREINSCRITO', 'LICENCIA', 'CONGELADO')
               )
           )
     """)).rowcount or 0
@@ -1891,13 +1897,16 @@ def limpiar_todas_matriculaciones(
 
     return {
         "mensaje": (
-            "Se eliminaron las matrículas, inscripciones y asignaciones de carrera "
-            "históricas. Las fichas personales de los estudiantes se conservaron."
+            "Base operativa limpiada correctamente (matrículas, notas, asistencias, caja, "
+            "deudas históricas, becas, licencias y logs). Se conservaron estudiantes, usuarios, "
+            "roles, docentes, horarios, malla, catálogos y tarifarios."
         ),
         "eliminados": {
             "inscripciones": int(totales["total_inscripciones"] or 0),
             "matriculaciones": int(totales["total_matriculaciones"] or 0),
             "detalle_asistencia": int(totales["total_detalle_asistencia"] or 0),
+            "sesiones_asistencia": int(totales["total_sesiones_asistencia"] or 0),
+            "notas_finales": int(totales["total_notas_finales"] or 0),
             "estudiante_carreras": int(totales["total_estudiante_carreras"] or 0),
         },
         "estudiantes_actualizados": int(estudiantes_actualizados),
@@ -2041,6 +2050,118 @@ def update_matriculacion(
     return _row_to_read(dict(row))
 
 
+def _sync_estudiante_tras_eliminar_matriculacion(
+    db: Session,
+    estudiante_id: int,
+    carrera_id_eliminada: int | None = None,
+) -> None:
+    """Sincroniza estudiante_carreras y el estado del estudiante tras eliminar matrícula(s)."""
+    if carrera_id_eliminada is not None:
+        tiene_otra_en_carrera = db.execute(
+            text("""
+                SELECT 1
+                FROM sgetecba.matriculaciones
+                WHERE estudiante_id = :eid
+                  AND carrera_id = :cid
+                  AND eliminado_en IS NULL
+                  AND activo = TRUE
+                LIMIT 1
+            """),
+            {"eid": estudiante_id, "cid": carrera_id_eliminada},
+        ).scalar()
+        if not tiene_otra_en_carrera:
+            db.execute(
+                text("""
+                    UPDATE sgetecba.estudiante_carreras
+                    SET eliminado_en = COALESCE(eliminado_en, NOW()),
+                        activo = FALSE,
+                        actualizado_en = NOW()
+                    WHERE estudiante_id = :eid
+                      AND carrera_id = :cid
+                      AND eliminado_en IS NULL
+                """),
+                {"eid": estudiante_id, "cid": carrera_id_eliminada},
+            )
+
+    otra_mat = db.execute(
+        text("""
+            SELECT id, carrera_id, turno_id, grupo_id
+            FROM sgetecba.matriculaciones
+            WHERE estudiante_id = :eid
+              AND eliminado_en IS NULL
+              AND activo = TRUE
+            ORDER BY id DESC
+            LIMIT 1
+        """),
+        {"eid": estudiante_id},
+    ).mappings().first()
+
+    tiene_insc_activas = db.execute(
+        text("""
+            SELECT 1
+            FROM sgetecba.inscripciones
+            WHERE estudiante_id = :eid
+              AND eliminado_en IS NULL
+              AND activo = TRUE
+              AND fecha_baja IS NULL
+            LIMIT 1
+        """),
+        {"eid": estudiante_id},
+    ).scalar()
+
+    if otra_mat:
+        db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET carrera_id = :cid,
+                    turno_id = COALESCE(:tid, turno_id),
+                    grupo_id = COALESCE(:gid, grupo_id),
+                    actualizado_en = NOW()
+                WHERE id = :eid AND eliminado_en IS NULL
+            """),
+            {
+                "eid": estudiante_id,
+                "cid": otra_mat["carrera_id"],
+                "tid": otra_mat["turno_id"],
+                "gid": otra_mat["grupo_id"],
+            },
+        )
+    elif not tiene_insc_activas:
+        pendiente_id = db.execute(
+            text("""
+                SELECT id FROM sgetecba.estados_estudiante
+                WHERE codigo = 'PENDIENTE_MATRICULA'
+                LIMIT 1
+            """)
+        ).scalar()
+        if not pendiente_id:
+            pendiente_id = db.execute(
+                text("SELECT id FROM sgetecba.estados_estudiante WHERE codigo = 'INTERESADO' LIMIT 1")
+            ).scalar()
+        db.execute(
+            text("""
+                UPDATE sgetecba.estudiantes
+                SET carrera_id = NULL,
+                    periodo_ingreso_id = NULL,
+                    turno_id = NULL,
+                    grupo_id = NULL,
+                    plan_pago_id = NULL,
+                    anio_pensum = NULL,
+                    fecha_inscripcion = NULL,
+                    estado_estudiante_id = CASE
+                        WHEN estado_estudiante_id IN (
+                            SELECT id FROM sgetecba.estados_estudiante
+                            WHERE codigo IN ('INSCRITO', 'ACTIVO', 'PREINSCRITO')
+                        ) THEN COALESCE(:pendiente_id, estado_estudiante_id)
+                        ELSE estado_estudiante_id
+                    END,
+                    actualizado_en = NOW()
+                WHERE id = :eid AND eliminado_en IS NULL
+            """),
+            {"eid": estudiante_id, "pendiente_id": pendiente_id},
+        )
+
+
 @router.delete("/{matriculacion_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_matriculacion(
     matriculacion_id: int,
@@ -2049,18 +2170,34 @@ def delete_matriculacion(
 ) -> None:
     # 1. Probar si es cabecera de matriculación
     mat = db.execute(
-        text("SELECT id FROM sgetecba.matriculaciones WHERE id = :id AND eliminado_en IS NULL"),
+        text("""
+            SELECT id, estudiante_id, carrera_id
+            FROM sgetecba.matriculaciones
+            WHERE id = :id AND eliminado_en IS NULL
+        """),
         {"id": matriculacion_id},
-    ).fetchone()
+    ).mappings().first()
 
     if mat:
         db.execute(
-            text("UPDATE sgetecba.inscripciones SET eliminado_en = NOW(), actualizado_en = NOW() WHERE matriculacion_id = :id AND eliminado_en IS NULL"),
+            text("""
+                UPDATE sgetecba.inscripciones
+                SET eliminado_en = NOW(),
+                    activo = FALSE,
+                    fecha_baja = COALESCE(fecha_baja, CURRENT_DATE),
+                    actualizado_en = NOW()
+                WHERE matriculacion_id = :id AND eliminado_en IS NULL
+            """),
             {"id": matriculacion_id},
         )
         db.execute(
             text("UPDATE sgetecba.matriculaciones SET eliminado_en = NOW(), activo = false, actualizado_en = NOW() WHERE id = :id"),
             {"id": matriculacion_id},
+        )
+        _sync_estudiante_tras_eliminar_matriculacion(
+            db,
+            int(mat["estudiante_id"]),
+            int(mat["carrera_id"]) if mat["carrera_id"] is not None else None,
         )
         db.commit()
 
@@ -2070,23 +2207,31 @@ def delete_matriculacion(
             record_id=matriculacion_id,
             user_id=current_user["user_id"],
             module="matriculaciones",
-            related_modules=["dashboard"],
+            related_modules=["dashboard", "estudiantes", "ofertas"],
             allowed_role_codes=ACADEMIC_ROLE_CODES,
         )
         return
 
     # 2. Si no es cabecera, probar si es una inscripción puntual
     existing = db.execute(
-        text("SELECT id FROM sgetecba.inscripciones WHERE id = :id AND eliminado_en IS NULL"),
+        text("SELECT id, estudiante_id FROM sgetecba.inscripciones WHERE id = :id AND eliminado_en IS NULL"),
         {"id": matriculacion_id},
-    ).fetchone()
+    ).mappings().first()
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matriculación no encontrada.")
 
     db.execute(
-        text("UPDATE sgetecba.inscripciones SET eliminado_en = NOW(), actualizado_en = NOW() WHERE id = :id"),
+        text("""
+            UPDATE sgetecba.inscripciones
+            SET eliminado_en = NOW(),
+                activo = FALSE,
+                fecha_baja = COALESCE(fecha_baja, CURRENT_DATE),
+                actualizado_en = NOW()
+            WHERE id = :id
+        """),
         {"id": matriculacion_id},
     )
+    _sync_estudiante_tras_eliminar_matriculacion(db, int(existing["estudiante_id"]), None)
     db.commit()
 
     emit_entity_event(
@@ -2095,7 +2240,7 @@ def delete_matriculacion(
         record_id=matriculacion_id,
         user_id=current_user["user_id"],
         module="matriculaciones",
-        related_modules=["dashboard"],
+        related_modules=["dashboard", "estudiantes", "ofertas"],
         allowed_role_codes=ACADEMIC_ROLE_CODES,
     )
 

@@ -472,6 +472,7 @@ def limpiar_datos_estudiantes(
     """)).mappings().first()
 
     # Hijos primero para respetar las claves foráneas.
+    db.execute(text("DELETE FROM sgetecba.descuentos_plan"))
     db.execute(text("DELETE FROM sgetecba.beca_aplicaciones"))
     db.execute(text("DELETE FROM sgetecba.pagos_estudiante"))
     db.execute(text("DELETE FROM sgetecba.plan_pago_items"))
@@ -481,10 +482,40 @@ def limpiar_datos_estudiantes(
     db.execute(text("DELETE FROM sgetecba.faltas"))
     db.execute(text("DELETE FROM sgetecba.detalle_asistencia"))
     db.execute(text("DELETE FROM sgetecba.abandonos_estudiantes"))
+    db.execute(text("DELETE FROM sgetecba.licencias_estudiante"))
+    db.execute(text("DELETE FROM sgetecba.licencias_estudiantes"))
+    db.execute(text("DELETE FROM sgetecba.historial_estados_estudiante"))
+    # Preservar notas finales importadas (desvincular estudiante_id para no bloquear FK)
+    db.execute(text("UPDATE sgetecba.notas_finales SET estudiante_id = NULL WHERE estudiante_id IS NOT NULL"))
     db.execute(text("DELETE FROM sgetecba.inscripciones"))
     db.execute(text("DELETE FROM sgetecba.matriculaciones"))
     db.execute(text("DELETE FROM sgetecba.estudiante_carreras"))
     db.execute(text("DELETE FROM sgetecba.estudiante_facultades"))
+    db.execute(text("DELETE FROM sgetecba.mapa_fuentes_estudiante"))
+    if db.execute(text("SELECT to_regclass('sgetecba.deudas_historicas')")).scalar():
+        db.execute(text("""
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'sgetecba' AND table_name = 'deudas_historicas' AND column_name = 'monto_pagado_directo'
+                ) THEN
+                    UPDATE sgetecba.deudas_historicas
+                    SET estudiante_id = NULL,
+                        monto_pagado = LEAST(COALESCE(monto_total, 0), COALESCE(monto_pagado_directo, 0)),
+                        saldo = GREATEST(0.0, COALESCE(monto_total, 0) - COALESCE(monto_pagado_directo, 0)),
+                        estado_deuda = CASE
+                            WHEN COALESCE(monto_total, 0) <= 0 THEN 'AL_DIA'
+                            WHEN GREATEST(0.0, COALESCE(monto_total, 0) - COALESCE(monto_pagado_directo, 0)) <= 0.01 THEN 'PAGADO'
+                            ELSE 'PENDIENTE'
+                        END,
+                        actualizado_en = NOW();
+                ELSE
+                    UPDATE sgetecba.deudas_historicas
+                    SET estudiante_id = NULL, actualizado_en = NOW();
+                END IF;
+            END $$;
+        """))
     db.execute(text("DELETE FROM sgetecba.estudiantes"))
     db.commit()
 

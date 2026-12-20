@@ -342,10 +342,14 @@ def planificacion(
             LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
             LEFT JOIN sgetecba.grupos g ON g.id = oa.grupo_id
             LEFT JOIN (
-                SELECT oferta_asignatura_id, COUNT(DISTINCT estudiante_id) AS total
-                FROM sgetecba.inscripciones
-                WHERE fecha_baja IS NULL
-                GROUP BY oferta_asignatura_id
+                SELECT i.oferta_asignatura_id, COUNT(DISTINCT i.estudiante_id) AS total
+                FROM sgetecba.inscripciones i
+                LEFT JOIN sgetecba.matriculaciones m ON m.id = i.matriculacion_id
+                WHERE i.eliminado_en IS NULL
+                  AND i.activo = TRUE
+                  AND i.fecha_baja IS NULL
+                  AND (i.matriculacion_id IS NULL OR (m.eliminado_en IS NULL AND m.activo = TRUE))
+                GROUP BY i.oferta_asignatura_id
             ) insc ON insc.oferta_asignatura_id = oa.id
             LEFT JOIN sgetecba.asignaciones_docente ad
                 ON ad.oferta_asignatura_id = oa.id
@@ -678,8 +682,12 @@ def listar_inscritos(
             FROM sgetecba.inscripciones i
             JOIN sgetecba.estudiantes e         ON e.id = i.estudiante_id
             LEFT JOIN sgetecba.estados_inscripcion ei ON ei.id = i.estado_inscripcion_id
+            LEFT JOIN sgetecba.matriculaciones m ON m.id = i.matriculacion_id
             WHERE i.oferta_asignatura_id = :oferta_id
               AND i.eliminado_en IS NULL
+              AND i.activo = TRUE
+              AND i.fecha_baja IS NULL
+              AND (i.matriculacion_id IS NULL OR (m.eliminado_en IS NULL AND m.activo = TRUE))
             ORDER BY e.nombre_completo ASC
         """),
         {"oferta_id": oferta_id},
