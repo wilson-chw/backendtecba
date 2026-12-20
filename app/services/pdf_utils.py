@@ -18,7 +18,7 @@ BLANCO         = colors.white
 
 _LOGO_PATH = str(
     Path(__file__).resolve().parent.parent.parent.parent
-    / "frontend" / "src" / "img" / "LogoNegro.png"
+    / "fronttecba" / "src" / "img" / "LogoNegro.png"
 )
 
 

@@ -55,9 +55,8 @@ def get_dashboard_resumen(db: Session, periodos_ids: list[int] | None = None) ->
         total_matriculaciones = db.execute(
             text("""
                 SELECT COUNT(*)
-                FROM sgetecba.inscripciones i
-                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id AND oa.eliminado_en IS NULL
-                WHERE i.eliminado_en IS NULL AND oa.periodo_academico_id = ANY(:pids)
+                FROM sgetecba.matriculaciones m
+                WHERE m.eliminado_en IS NULL AND m.periodo_academico_id = ANY(:pids)
             """),
             params_p,
         ).scalar() or 0

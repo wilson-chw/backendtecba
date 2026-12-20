@@ -1,6 +1,6 @@
 from datetime import date
 from math import ceil
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse, Response
@@ -20,8 +20,14 @@ from app.crud.asistencias_crud import (
     update_asistencia,
 )
 from app.schemas.asistencias import AsistenciaCreate, AsistenciaDetailRead, AsistenciaUpdate, EstadoAsistenciaRead
-from app.schemas.common import AsistenciaRead, PageMeta, PaginatedResponse
+from app.schemas.common import (
+    AsistenciaMateriaConAsistencia,
+    AsistenciaRead,
+    PageMeta,
+    PaginatedResponse,
+)
 from app.services.asistencias_pdf import generar_pdf_asistencias
+from app.services.asistencias_filtros import build_asistencia_filtros
 from app.services.planilla_libro import generar_planilla_libro, generar_historial_libro
 
 router = APIRouter()
@@ -32,6 +38,7 @@ _ROLES_ESCRITURA = ATTENDANCE_WRITE_ROLES
 
 class ReporteAsistenciaAlumno(BaseModel):
     estudiante_id: int
+    oferta_asignatura_id: int
     nombre_completo: str
     cedula_identidad: str | None = None
     codigo_estudiante: str | None = None
@@ -61,6 +68,10 @@ def informe_pdf_asistencias(
     estudiante_id: int | None = Query(default=None),
     oferta_asignatura_id: int | None = Query(default=None),
     estudiante_q: str | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
+    carrera_ids: list[int] | None = Query(default=None),
+    asignatura_nombres: list[str] | None = Query(default=None),
+    estados: list[Literal["PRESENTE", "FALTA", "JUSTIFICADO", "RETRASO", "LICENCIA", "CONGELADO", "ABANDONO"]] | None = Query(default=None),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*_ROLES_LECTURA)),
 ) -> Response:
@@ -71,6 +82,10 @@ def informe_pdf_asistencias(
         estudiante_id=estudiante_id,
         oferta_asignatura_id=oferta_asignatura_id,
         estudiante_q=estudiante_q,
+        periodo_ids=periodo_ids,
+        carrera_ids=carrera_ids,
+        asignatura_nombres=asignatura_nombres,
+        estados=estados,
     )
     return Response(
         content=pdf_bytes,
@@ -126,12 +141,16 @@ def reporte_asistencias(
     carrera_id: int | None = Query(default=None),
     oferta_asignatura_id: int | None = Query(default=None),
     periodo_academico_id: int | None = Query(default=None),
+    nivel_academico_id: int | None = Query(default=None),
+    turno_id: int | None = Query(default=None),
+    estado: Literal["PRESENTE", "FALTA", "JUSTIFICADO", "RETRASO", "LICENCIA", "CONGELADO", "ABANDONO"] | None = Query(default=None),
     solo_en_riesgo: bool = Query(default=False),
     umbral_riesgo: float = Query(default=75.0, ge=0, le=100),
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*_ROLES_LECTURA)),
 ) -> PaginatedResponse[ReporteAsistenciaAlumno]:
     filtros_oferta = ["oa.eliminado_en IS NULL"]
+    filtros_estado: list[str] = []
     params: dict = {}
 
     if carrera_id:
@@ -143,8 +162,55 @@ def reporte_asistencias(
     if periodo_academico_id:
         filtros_oferta.append("oa.periodo_academico_id = :periodo_academico_id")
         params["periodo_academico_id"] = periodo_academico_id
+    if nivel_academico_id:
+        filtros_oferta.append("oa.nivel_academico_id = :nivel_academico_id")
+        params["nivel_academico_id"] = nivel_academico_id
+    if turno_id:
+        filtros_oferta.append("oa.turno_id = :turno_id")
+        params["turno_id"] = turno_id
+
+    if estado == "CONGELADO":
+        filtros_estado.append("UPPER(COALESCE(ee.nombre, '')) LIKE '%CONGELAD%'")
+    elif estado:
+        condiciones_estado = {
+            "PRESENTE": "UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%PRESENTE%'",
+            "FALTA": (
+                "UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%AUSENTE%' "
+                "AND UPPER(COALESCE(ea_estado.nombre, '')) NOT LIKE '%JUSTIFICADO%'"
+            ),
+            "JUSTIFICADO": "UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%JUSTIFICADO%'",
+            "RETRASO": (
+                "UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%TARDANZA%' "
+                "OR UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%RETRASO%'"
+            ),
+            "LICENCIA": (
+                "UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%JUSTIFICADO%' "
+                "OR UPPER(COALESCE(ee.nombre, '')) LIKE '%LICENCIA%'"
+            ),
+            "ABANDONO": (
+                "UPPER(COALESCE(ea_estado.nombre, '')) LIKE '%ABANDONO%' "
+                "OR UPPER(COALESCE(ee.nombre, '')) LIKE '%ABANDONO%'"
+            ),
+        }
+        filtros_estado.append(f"""
+            EXISTS (
+                SELECT 1
+                FROM sgetecba.detalle_asistencia da_estado
+                JOIN sgetecba.sesiones_asistencia sa_estado
+                    ON sa_estado.id = da_estado.sesion_asistencia_id
+                    AND sa_estado.eliminado_en IS NULL
+                    AND sa_estado.estado_sesion != 'CANCELADA'
+                LEFT JOIN sgetecba.estados_asistencia ea_estado
+                    ON ea_estado.id = da_estado.estado_asistencia_id
+                WHERE da_estado.estudiante_id = e.id
+                    AND da_estado.eliminado_en IS NULL
+                    AND sa_estado.oferta_asignatura_id = oa.id
+                    AND ({condiciones_estado[estado]})
+            )
+        """)
 
     where_oferta = " AND ".join(filtros_oferta)
+    where_estado = " AND " + " AND ".join(filtros_estado) if filtros_estado else ""
 
     having = ""
     if solo_en_riesgo:
@@ -168,9 +234,9 @@ def reporte_asistencias(
         LEFT JOIN sgetecba.detalle_asistencia da ON da.sesion_asistencia_id = sa.id
             AND da.estudiante_id = e.id AND da.eliminado_en IS NULL
         LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
-        WHERE i.eliminado_en IS NULL AND i.activo = true
+        WHERE i.eliminado_en IS NULL AND i.activo = true{where_estado}
         GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
-                 c.nombre, asig.nombre, ee.nombre
+                 c.nombre, asig.nombre, ee.nombre, oa.id
         {having}
     """
 
@@ -186,6 +252,7 @@ def reporte_asistencias(
     rows = db.execute(text(f"""
         SELECT
             e.id                                                                    AS estudiante_id,
+            oa.id                                                                   AS oferta_asignatura_id,
             e.nombre_completo,
             e.cedula_identidad,
             e.codigo_estudiante,
@@ -213,6 +280,7 @@ def reporte_asistencias(
         items_reporte.append(
             ReporteAsistenciaAlumno(
                 estudiante_id=int(r["estudiante_id"]),
+                oferta_asignatura_id=int(r["oferta_asignatura_id"]),
                 nombre_completo=r["nombre_completo"] or "",
                 cedula_identidad=r.get("cedula_identidad"),
                 codigo_estudiante=r.get("codigo_estudiante"),
@@ -242,6 +310,10 @@ def get_asistencias(
     fecha_hasta: date | None = Query(default=None),
     carrera_id: int | None = Query(default=None),
     periodo_academico_id: int | None = Query(default=None),
+    periodo_ids: list[int] | None = Query(default=None),
+    carrera_ids: list[int] | None = Query(default=None),
+    asignatura_nombres: list[str] | None = Query(default=None),
+    estados: list[Literal["PRESENTE", "FALTA", "JUSTIFICADO", "RETRASO", "LICENCIA", "CONGELADO", "ABANDONO"]] | None = Query(default=None),
     oferta_asignatura_id: int | None = Query(default=None),
     sesion_asistencia_id: int | None = Query(default=None, description="Filtrar por sesión específica"),
     estudiante_id: int | None = Query(default=None),
@@ -249,43 +321,22 @@ def get_asistencias(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*_ROLES_LECTURA)),
 ) -> PaginatedResponse[AsistenciaRead]:
-    filters = [
-        "da.eliminado_en IS NULL",
-        "sa.eliminado_en IS NULL",
-        "oa.eliminado_en IS NULL",
-        "e.eliminado_en IS NULL",
-    ]
-    params: dict = {}
-
-    if fecha_desde:
-        filters.append("sa.fecha_clase >= :fecha_desde")
-        params["fecha_desde"] = fecha_desde
-    if fecha_hasta:
-        filters.append("sa.fecha_clase <= :fecha_hasta")
-        params["fecha_hasta"] = fecha_hasta
-    if carrera_id:
-        filters.append("oa.carrera_id = :carrera_id")
-        params["carrera_id"] = carrera_id
-    if periodo_academico_id:
-        filters.append("oa.periodo_academico_id = :periodo_academico_id")
-        params["periodo_academico_id"] = periodo_academico_id
-    if oferta_asignatura_id:
-        filters.append("sa.oferta_asignatura_id = :oferta_asignatura_id")
-        params["oferta_asignatura_id"] = oferta_asignatura_id
-    if sesion_asistencia_id:
-        filters.append("da.sesion_asistencia_id = :sesion_asistencia_id")
+    where, params = build_asistencia_filtros(
+        fecha_desde=fecha_desde,
+        fecha_hasta=fecha_hasta,
+        carrera_id=carrera_id,
+        periodo_academico_id=periodo_academico_id,
+        periodo_ids=periodo_ids,
+        carrera_ids=carrera_ids,
+        oferta_asignatura_id=oferta_asignatura_id,
+        estudiante_id=estudiante_id,
+        estudiante_q=estudiante_q,
+        asignatura_nombres=asignatura_nombres,
+        estados=estados,
+    )
+    if sesion_asistencia_id is not None:
+        where += " AND da.sesion_asistencia_id = :sesion_asistencia_id"
         params["sesion_asistencia_id"] = sesion_asistencia_id
-    if estudiante_id:
-        filters.append("da.estudiante_id = :estudiante_id")
-        params["estudiante_id"] = estudiante_id
-    if estudiante_q and estudiante_q.strip():
-        filters.append(
-            "(LOWER(e.nombre_completo) LIKE LOWER(:estudiante_q)"
-            " OR LOWER(e.cedula_identidad) LIKE LOWER(:estudiante_q))"
-        )
-        params["estudiante_q"] = f"%{estudiante_q.strip()}%"
-
-    where = " AND ".join(filters)
 
     total = db.execute(
         text(f"""
@@ -297,6 +348,9 @@ def get_asistencias(
                 AND oa.eliminado_en IS NULL
             JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id
                 AND e.eliminado_en IS NULL
+            LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+            JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+            LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
             WHERE {where}
         """),
         params,
@@ -308,6 +362,8 @@ def get_asistencias(
         text(f"""
             SELECT
                 da.id,
+                da.sesion_asistencia_id,
+                sa.oferta_asignatura_id,
                 sa.fecha_clase                          AS fecha,
                 da.estudiante_id,
                 COALESCE(e.nombre_completo, '')         AS estudiante_nombre,
@@ -334,10 +390,45 @@ def get_asistencias(
         {**params, "offset": (page - 1) * page_size, "limit": page_size},
     ).mappings().all()
 
+    materias_por_estudiante: dict[int, list[AsistenciaMateriaConAsistencia]] = {}
+    if rows:
+        estudiante_ids = list({int(row["estudiante_id"]) for row in rows})
+        materias_rows = db.execute(
+            text(f"""
+                SELECT DISTINCT
+                    da.estudiante_id,
+                    oa.id AS oferta_asignatura_id,
+                    COALESCE(asig.nombre, '') AS asignatura_nombre
+                FROM sgetecba.detalle_asistencia da
+                JOIN sgetecba.sesiones_asistencia sa ON sa.id = da.sesion_asistencia_id
+                    AND sa.eliminado_en IS NULL
+                JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id
+                    AND e.eliminado_en IS NULL
+                LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
+                JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
+                    AND oa.eliminado_en IS NULL
+                JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+                LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+                WHERE {where}
+                    AND da.estudiante_id = ANY(:student_ids)
+                ORDER BY da.estudiante_id, asignatura_nombre, oa.id
+            """),
+            {**params, "student_ids": estudiante_ids},
+        ).mappings().all()
+        for materia_row in materias_rows:
+            materias_por_estudiante.setdefault(int(materia_row["estudiante_id"]), []).append(
+                AsistenciaMateriaConAsistencia(
+                    oferta_asignatura_id=int(materia_row["oferta_asignatura_id"]),
+                    asignatura_nombre=materia_row["asignatura_nombre"],
+                )
+            )
+
     return PaginatedResponse(
         items=[
             AsistenciaRead(
                 id=row["id"],
+                sesion_asistencia_id=row["sesion_asistencia_id"],
+                oferta_asignatura_id=row["oferta_asignatura_id"],
                 fecha=row["fecha"],
                 estudiante_id=row["estudiante_id"],
                 estudiante_nombre=row["estudiante_nombre"],
@@ -347,6 +438,7 @@ def get_asistencias(
                 estado_asistencia=row["estado_asistencia"],
                 observacion=row["observacion"],
                 estado_estudiante=row["estado_estudiante"],
+                materias_con_asistencia=materias_por_estudiante.get(int(row["estudiante_id"]), []),
             )
             for row in rows
         ],

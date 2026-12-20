@@ -278,10 +278,17 @@ class MatriculacionInscribir(BaseModel):
     # Horarios elegidos por materia. Si una materia no tiene horarios, se usa la oferta base.
     selecciones: list[SeleccionHorarioMatricula] = Field(default_factory=list)
 
+class AsistenciaMateriaConAsistencia(BaseModel):
+    oferta_asignatura_id: int
+    asignatura_nombre: str
+
+
 class AsistenciaRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    sesion_asistencia_id: int | None = None
+    oferta_asignatura_id: int | None = None
     fecha: date | None = None
     estudiante_id: int
     estudiante_nombre: str
@@ -291,6 +298,7 @@ class AsistenciaRead(BaseModel):
     estado_asistencia: str | None = None
     observacion: str | None = None
     estado_estudiante: str | None = None
+    materias_con_asistencia: list[AsistenciaMateriaConAsistencia] = Field(default_factory=list)
 
 # ── Facultades ──────────────────────────────────────────────────────────────
 
