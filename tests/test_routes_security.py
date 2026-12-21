@@ -72,3 +72,34 @@ def test_direction_cannot_write_catalogs_or_import(client) -> None:
     assert carrera_response.status_code == 403
     assert asignatura_response.status_code == 403
     assert import_response.status_code == 403
+
+
+def test_assistant_academic_can_create_docente_assignment(client) -> None:
+    from app.core.database import get_db
+    from app.main import app
+
+    class EmptyResult:
+        def first(self):
+            return None
+
+    class EmptyDatabase:
+        def execute(self, *_args, **_kwargs):
+            return EmptyResult()
+
+    app.dependency_overrides[get_current_user] = lambda: {
+        "user_id": 7,
+        "role_code": "ASISTENTE_ACADEMICO",
+        "role_name": "Asistente Académico",
+        "sub": "asistente.demo",
+    }
+    app.dependency_overrides[get_db] = EmptyDatabase
+    try:
+        response = client.post(
+            "/api/v1/docentes/asignaciones",
+            json={"docente_id": 1, "oferta_asignatura_id": 1},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Docente no encontrado."

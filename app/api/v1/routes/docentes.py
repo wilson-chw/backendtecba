@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN
+from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO
 from app.core.security import get_password_hash
 from app.services.docentes_excel import (
     exportar_docentes_excel,
@@ -53,7 +53,7 @@ def listar_todas_asignaciones(
 def crear_asignacion(
     data: AsignacionCreate,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(ROLE_ADMIN)),
+    _: dict = Depends(require_roles(ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO)),
 ) -> AsignacionRead:
     docente = db.execute(
         text("SELECT id FROM sgetecba.docentes WHERE id = :id AND eliminado_en IS NULL LIMIT 1"),
