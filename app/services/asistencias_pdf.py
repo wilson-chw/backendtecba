@@ -146,10 +146,28 @@ def generar_pdf_asistencias(
             periodo_ids, carrera_ids, asignatura_nombres,
         )
         sesiones = db.execute(text(f"""
-            SELECT sa.id, sa.fecha_clase, sa.hora_inicio, asig.nombre AS asignatura
+            SELECT sa.id, sa.fecha_clase, sa.hora_inicio,
+                   oa.id AS oferta_id,
+                   asig.nombre AS asignatura, asig.codigo AS codigo,
+                   c.nombre AS carrera, pa.nombre AS periodo,
+                   t.nombre AS turno, na.nombre AS nivel,
+                   (SELECT CONCAT_WS(' ', d.nombres, d.apellidos)
+                    FROM sgetecba.asignaciones_docente ad
+                    JOIN sgetecba.docentes d ON d.id = ad.docente_id
+                    WHERE ad.oferta_asignatura_id = oa.id
+                      AND ad.activo IS TRUE AND ad.eliminado_en IS NULL
+                    ORDER BY ad.id DESC LIMIT 1) AS docente,
+                   (SELECT COUNT(*)
+                    FROM sgetecba.inscripciones i
+                    WHERE i.oferta_asignatura_id = oa.id
+                      AND i.activo IS TRUE AND i.eliminado_en IS NULL) AS total_inscritos
             FROM sgetecba.sesiones_asistencia sa
             JOIN sgetecba.ofertas_asignaturas oa ON oa.id = sa.oferta_asignatura_id
             JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
+            LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+            LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = oa.periodo_academico_id
+            LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
+            LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
             WHERE {where_sesiones}
             ORDER BY sa.fecha_clase ASC, sa.hora_inicio ASC, asig.nombre ASC
         """), params_sesiones).mappings().all()
@@ -193,12 +211,10 @@ def generar_pdf_asistencias(
     )
     elementos = []
     total_sesiones = len(sesiones)
-    resumen_filtros = [
-        ("Desde", str(fecha_desde) if fecha_desde else "—"),
-        ("Hasta", str(fecha_hasta) if fecha_hasta else "—"),
-        ("Estudiante", estudiante_q or "—"),
-        ("Total registros", str(len(registros_filtrados))),
-    ]
+    datos_ofertas = {
+        int(session["oferta_id"]): session
+        for session in sesiones
+    }
     bloques = [sesiones[i:i + sesiones_por_bloque] for i in range(0, total_sesiones, sesiones_por_bloque)]
     if not bloques:
         bloques = [[]]
@@ -207,7 +223,19 @@ def generar_pdf_asistencias(
         if indice_bloque:
             elementos.append(PageBreak())
         elementos += encabezado_institucional(_PRINT_WIDTH, "Historial de Asistencia")
-        elementos += caja_resumen(resumen_filtros, _PRINT_WIDTH)
+        ofertas_bloque = dict.fromkeys(int(session["oferta_id"]) for session in bloque)
+        for oferta_id in ofertas_bloque:
+            oferta = datos_ofertas[oferta_id]
+            elementos += caja_resumen([
+                ("Asignatura", oferta["asignatura"] or "—"),
+                ("Código", oferta["codigo"] or "—"),
+                ("Carrera", oferta["carrera"] or "—"),
+                ("Período", oferta["periodo"] or "—"),
+                ("Docente", oferta["docente"] or "—"),
+                ("Turno", oferta["turno"] or "—"),
+                ("Año / Nivel", oferta["nivel"] or "—"),
+                ("Total inscritos", str(oferta["total_inscritos"] or 0)),
+            ], _PRINT_WIDTH)
 
         if not estudiantes or not bloque:
             elementos += [Spacer(1, 0.6 * cm), Paragraph("No se encontraron registros para los filtros aplicados.", _STYLES["Normal"])]

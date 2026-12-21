@@ -6,7 +6,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
-from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,58 @@ from app.services.pdf_utils import (
 )
 
 _PW = landscape(A4)[0] - 3 * cm  # usable width: 1.5 cm margins each side
+
+
+def _cabecera_nomina(oferta, horarios_str: str, total_alumnos: int, pw: float) -> list:
+    negro = colors.HexColor("#111827")
+    logo_path = Path(__file__).resolve().parents[3] / "fronttecba" / "src" / "img" / "LogoTecbaPdf.png"
+    logo_flowable: object = ""
+    if logo_path.exists():
+        logo_flowable = Image(str(logo_path), width=3.2 * cm, height=1.1 * cm, kind="proportional")
+
+    cab_inst = Table(
+        [
+            [
+                logo_flowable,
+                Paragraph(
+                    "<b>SGETECBA</b><br/><font size=8 color='#475569'>Sistema de Gestión Estudiantil TECBA</font>",
+                    ParagraphStyle("cab_titulo_nomina", fontName="Helvetica-Bold", fontSize=12, textColor=negro, leading=14),
+                ),
+                Paragraph(
+                    f"<font size=8 color='#475569'>Generado:<br/>{date.today().strftime('%d/%m/%Y')}</font>",
+                    ParagraphStyle("cab_fecha_nomina", fontName="Helvetica", fontSize=8, alignment=2, textColor=colors.HexColor("#475569")),
+                ),
+            ],
+            [Paragraph(
+                "NÓMINA OFICIAL Y CONTROL DE ASISTENCIA",
+                ParagraphStyle("cab_banda_nomina", fontName="Helvetica-Bold", fontSize=10, alignment=1, textColor=colors.white),
+            ), "", ""],
+        ],
+        colWidths=[3.6 * cm, pw - 6.6 * cm, 3.0 * cm],
+    )
+    cab_inst.setStyle(TableStyle([
+        ("SPAN", (0, 1), (-1, 1)),
+        ("BOX", (0, 0), (-1, 0), 1.0, negro),
+        ("BACKGROUND", (0, 1), (-1, 1), negro),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, 0), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ("TOPPADDING", (0, 1), (-1, 1), 5),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    resumen = caja_resumen([
+        ("Materia", f"{oferta['asignatura_codigo'] or ''} - {oferta['asignatura_nombre']}"),
+        ("Carrera", oferta["carrera_nombre"] or "—"),
+        ("Docente", oferta["docente_nombre"] or "Por asignar"),
+        ("Semestre", oferta["nivel_nombre"] or "—"),
+        ("Grupo", oferta["grupo_nombre"] or "—"),
+        ("Turno", oferta["turno_nombre"] or "—"),
+        ("Horario", horarios_str),
+        ("Inscritos", f"{total_alumnos} estudiantes"),
+    ], pw)
+    return [cab_inst, Spacer(1, 0.25 * cm), *resumen]
 
 
 def generar_planilla_sesion(db: Session, sesion_id: int) -> bytes:
@@ -178,6 +230,16 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
         ORDER BY dia_semana, hora_inicio
     """), {"oid": oferta_id}).mappings().all()
 
+    sesiones_rows = db.execute(text("""
+        SELECT fecha_clase, hora_inicio, hora_fin
+        FROM sgetecba.sesiones_asistencia
+        WHERE oferta_asignatura_id = :oid
+          AND eliminado_en IS NULL
+          AND estado_sesion != 'CANCELADA'
+        ORDER BY fecha_clase ASC, hora_inicio ASC
+    """), {"oid": oferta_id}).mappings().all()
+    sesiones = [dict(row) for row in sesiones_rows]
+
     dias_map = {1: "Lun", 2: "Mar", 3: "Mié", 4: "Jue", 5: "Vie", 6: "Sáb", 7: "Dom"}
     horarios_str = ", ".join(
         f"{dias_map.get(hr['dia_semana'], '')} {str(hr['hora_inicio'])[:5]}-{str(hr['hora_fin'])[:5]}"
@@ -267,7 +329,12 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
 
     NUM_CASILLAS = 10
     cabecera_fila1 = ["#", "Cédula", "Código", "Nombres y Apellidos"] + [f"Clase {i+1}" for i in range(NUM_CASILLAS)] + ["Obs / %"]
-    cabecera_fila2 = ["", "", "", "Fecha / Firma:"] + ["" for _ in range(NUM_CASILLAS)] + [""]
+    fechas_clase = [
+        sesion["fecha_clase"].strftime("%d/%m/%Y") if sesion and sesion["fecha_clase"] else ""
+        for sesion in sesiones[:NUM_CASILLAS]
+    ]
+    fechas_clase.extend([""] * (NUM_CASILLAS - len(fechas_clase)))
+    cabecera_fila2 = ["", "", "", "Fecha de clase:"] + fechas_clase + [""]
 
     filas = [cabecera_fila1, cabecera_fila2]
     for r in alumnos:
@@ -282,6 +349,7 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
     tabla.setStyle(TableStyle([
         ("FONTNAME",       (0, 0), (-1, 1), "Helvetica-Bold"),
         ("FONTSIZE",       (0, 0), (-1, -1), 7.5),
+        ("FONTSIZE",       (4, 1), (3 + NUM_CASILLAS, 1), 6.5),
         ("BACKGROUND",     (0, 0), (-1, 0), NEGRO),
         ("TEXTCOLOR",      (0, 0), (-1, 0), colors.white),
         ("BACKGROUND",     (0, 1), (-1, 1), colors.HexColor("#F1F5F9")),
@@ -296,6 +364,51 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
         ("MINROWHEIGHT",   (0, 2), (-1, -1), 0.65 * cm),
     ]))
     elementos.append(tabla)
+
+    for inicio_sesiones in range(NUM_CASILLAS, len(sesiones), NUM_CASILLAS):
+        elementos.append(PageBreak())
+        elementos.extend(_cabecera_nomina(oferta, horarios_str, len(alumnos), pw))
+        bloque = sesiones[inicio_sesiones:inicio_sesiones + NUM_CASILLAS]
+        fechas_bloque = [
+            sesion["fecha_clase"].strftime("%d/%m/%Y") if sesion["fecha_clase"] else ""
+            for sesion in bloque
+        ]
+        fechas_bloque.extend([""] * (NUM_CASILLAS - len(fechas_bloque)))
+        cabecera_bloque = [
+            ["#", "Cédula", "Código", "Nombres y Apellidos"]
+            + [f"Clase {inicio_sesiones + i + 1}" for i in range(NUM_CASILLAS)]
+            + ["Obs / %"],
+            ["", "", "", "Fecha de clase:"] + fechas_bloque + [""],
+        ]
+        filas_bloque = cabecera_bloque + [
+            [str(alumno[0]), str(alumno[3]), str(alumno[1]), str(alumno[2])] + [""] * NUM_CASILLAS + [""]
+            for alumno in alumnos
+        ]
+        tabla_bloque = Table(
+            filas_bloque,
+            colWidths=[0.8 * cm, 2.2 * cm, 2.2 * cm, 7.5 * cm] + [1.2 * cm] * NUM_CASILLAS + [2.0 * cm],
+            repeatRows=2,
+        )
+        tabla_bloque.setStyle(TableStyle([
+            ("FONTNAME", (0, 0), (-1, 1), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 7.5),
+            ("FONTSIZE", (0, 1), (-1, 1), 6.5),
+            ("FONTSIZE", (0, 2), (-1, -1), 7.5),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#111827")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F1F5F9")),
+            ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#111827")),
+            ("ALIGN", (0, 0), (2, -1), "CENTER"),
+            ("ALIGN", (4, 0), (-1, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ROWBACKGROUNDS", (0, 2), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("MINROWHEIGHT", (0, 1), (-1, 1), 0.6 * cm),
+            ("MINROWHEIGHT", (0, 2), (-1, -1), 0.65 * cm),
+        ]))
+        elementos.append(tabla_bloque)
 
     elementos.append(Spacer(1, 0.6 * cm))
     leyenda_firmas = Table([

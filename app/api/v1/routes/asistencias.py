@@ -478,6 +478,7 @@ def reporte_riesgo_por_carrera(
     """Reporte gerencial de asistencia por carrera (gráfica) y nómina de estudiantes con faltas críticas."""
     filtros = ["sa.eliminado_en IS NULL", "sa.estado_sesion != 'CANCELADA'", "oa.eliminado_en IS NULL"]
     params: dict = {"min_faltas": min_faltas}
+    ids_carrera_parseados: list[int] = []
 
     if periodo_ids:
         pids_parsed = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
@@ -489,10 +490,9 @@ def reporte_riesgo_por_carrera(
         params["periodo_id"] = periodo_academico_id
 
     if carrera_ids:
-        ids_parsed = [int(x.strip()) for x in carrera_ids.split(",") if x.strip().isdigit()]
-        if ids_parsed:
-            filtros.append("oa.carrera_id = ANY(:carrera_ids)")
-            params["carrera_ids"] = ids_parsed
+        ids_carrera_parseados = [int(x.strip()) for x in carrera_ids.split(",") if x.strip().isdigit()]
+        if ids_carrera_parseados:
+            params["carrera_ids"] = ids_carrera_parseados
 
     if fecha_inicio:
         filtros.append("sa.fecha_clase >= :fecha_inicio")
@@ -502,7 +502,12 @@ def reporte_riesgo_por_carrera(
         filtros.append("sa.fecha_clase <= :fecha_fin")
         params["fecha_fin"] = fecha_fin
 
+    filtros_riesgo = filtros.copy()
+    if ids_carrera_parseados:
+        filtros_riesgo.append("oa.carrera_id = ANY(:carrera_ids)")
+
     where_sql = " AND ".join(filtros)
+    where_riesgo_sql = " AND ".join(filtros_riesgo)
 
     # 1. Resumen por carrera para gráfica de barras/columnas
     carrera_sql = text(f"""
@@ -566,7 +571,7 @@ def reporte_riesgo_por_carrera(
         JOIN sgetecba.detalle_asistencia da ON da.sesion_asistencia_id = sa.id AND da.eliminado_en IS NULL
         JOIN sgetecba.estudiantes e ON e.id = da.estudiante_id AND e.eliminado_en IS NULL
         LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
-        WHERE {where_sql}
+        WHERE {where_riesgo_sql}
         GROUP BY e.id, e.nombre_completo, e.cedula_identidad, e.phone, c.nombre, asig.nombre
         HAVING COUNT(CASE WHEN COALESCE(ea.cuenta_como_falta, FALSE) = TRUE
                             OR UPPER(COALESCE(ea.codigo, '')) IN ('FALTA', 'F', 'AUSENTE') THEN 1 END) >= :umbral_efectivo
