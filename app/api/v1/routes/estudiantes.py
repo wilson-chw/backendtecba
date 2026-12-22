@@ -2,7 +2,7 @@ import json
 import os
 import shutil
 from datetime import date, datetime
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -65,6 +65,110 @@ _UPLOADS_BASE = os.path.normpath(
 )
 
 router = APIRouter()
+
+
+def _build_cuota_notifications(
+    items: list[Mapping[str, Any]],
+    today: date,
+) -> list[dict[str, Any]]:
+    notifications = []
+    for item in items:
+        amount = float(item.get("monto") or 0)
+        scholarship = float(item.get("monto_beca") or 0)
+        discount = float(item.get("monto_descuento") or 0)
+        paid = float(item.get("monto_pagado") or 0)
+        balance = max(0.0, amount - scholarship - discount - paid)
+        if balance <= 0.01:
+            continue
+
+        due_date = item.get("fecha_vencimiento")
+        installment_number = item.get("nro_cuota") or item.get("id")
+        description = item.get("descripcion") or f"Cuota {installment_number}"
+        date_text = due_date.strftime("%d/%m/%Y") if due_date else "Sin fecha de vencimiento"
+        notice = {
+            "id": f"cuota-{item['id']}",
+            "tipo": "CUOTA",
+            "fecha": date_text,
+            "monto": round(balance, 2),
+            "destino": "/estudiantes/cuenta",
+            "color": "#d97706",
+        }
+
+        if not due_date:
+            notice.update({
+                "titulo": "Tienes una cuota pendiente",
+                "descripcion": f"{description}. Saldo pendiente: Bs {balance:.2f}.",
+            })
+        else:
+            days_until_due = (due_date - today).days
+            if days_until_due < 0:
+                notice.update({
+                    "titulo": "Tienes una cuota pendiente vencida",
+                    "descripcion": f"{description}. Venció el {date_text}; saldo pendiente: Bs {balance:.2f}.",
+                    "color": "#dc2626",
+                })
+            elif days_until_due == 0:
+                notice.update({
+                    "titulo": "Tu cuota vence hoy",
+                    "descripcion": f"{description}. Saldo pendiente: Bs {balance:.2f}.",
+                })
+            elif days_until_due <= 7:
+                day_unit = "día" if days_until_due == 1 else "días"
+                notice.update({
+                    "titulo": "Próximo vencimiento de cuota",
+                    "descripcion": (
+                        f"{description} vence en {days_until_due} {day_unit} ({date_text}). "
+                        f"Saldo pendiente: Bs {balance:.2f}."
+                    ),
+                })
+            else:
+                notice.update({
+                    "titulo": "Tienes una cuota pendiente",
+                    "descripcion": (
+                        f"{description}. Vence el {date_text}; "
+                        f"saldo pendiente: Bs {balance:.2f}."
+                    ),
+                })
+
+        notifications.append(notice)
+    return notifications
+
+
+def _build_partial_grade_notifications(
+    rows: list[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    stages = (
+        ("p1", "Primer parcial", "Se publicó el primer parcial"),
+        ("p2", "Segundo parcial", "Se publicó el segundo parcial"),
+        ("p3", "Tercer parcial", "Se publicó el tercer parcial"),
+        ("ef", "Evaluación final", "Se publicó la evaluación final"),
+    )
+    notifications = []
+    for row in rows:
+        for key, label, title in stages:
+            if not row.get(f"{key}_locked"):
+                continue
+            components = json.loads(row.get(f"{key}_json") or "{}")
+            score = 0.0
+            for value in components.values():
+                if value is None or not str(value).strip():
+                    continue
+                try:
+                    score += float(value)
+                except (TypeError, ValueError):
+                    continue
+
+            updated_at = row.get("actualizado_en")
+            notifications.append({
+                "id": f"desglose-{row['oferta_asignatura_id']}-{row['estudiante_id']}-{key}",
+                "tipo": "CALIFICACION",
+                "titulo": title,
+                "descripcion": f"{row['materia']}: {label} — nota {score:g}.",
+                "fecha": updated_at.strftime("%d/%m/%Y") if updated_at else "Reciente",
+                "color": "#2563eb",
+                "destino": "/estudiantes/calificaciones",
+            })
+    return notifications
 
 
 def _score_parts(row: dict, field: str, legacy_fields: tuple[str, ...]) -> float | None:
@@ -546,6 +650,13 @@ def get_estudiante_dashboard(
     current_user: dict = Depends(get_current_user),
 ):
     user_id = current_user.get("user_id")
+    student_id = _resolve_estudiante_id_for_user(
+        db,
+        user_id,
+        current_user.get("sub") or current_user.get("username"),
+    )
+    if not student_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
 
     # 1. Datos del estudiante y su matrícula activa
     est_sql = text("""
@@ -568,7 +679,7 @@ def get_estudiante_dashboard(
         LEFT JOIN sgetecba.periodos_academicos p ON p.id = m.periodo_academico_id
         WHERE e.id = :estudiante_id
     """)
-    est_row = db.execute(est_sql, {"estudiante_id": user_id}).mappings().first()
+    est_row = db.execute(est_sql, {"estudiante_id": student_id}).mappings().first()
     if not est_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estudiante no encontrado.")
 
@@ -581,7 +692,7 @@ def get_estudiante_dashboard(
         WHERE i.estudiante_id = :estudiante_id AND i.activo = TRUE AND i.eliminado_en IS NULL
         ORDER BY a.nombre ASC
     """)
-    insc_rows = [dict(r) for r in db.execute(insc_sql, {"estudiante_id": user_id}).mappings().all()]
+    insc_rows = [dict(r) for r in db.execute(insc_sql, {"estudiante_id": student_id}).mappings().all()]
     materias_count = len(insc_rows)
 
     # 3. Calificaciones
@@ -595,7 +706,7 @@ def get_estudiante_dashboard(
         ORDER BY c.id DESC
         LIMIT 5
     """)
-    calif_rows = [dict(r) for r in db.execute(calif_sql, {"estudiante_id": user_id}).mappings().all()]
+    calif_rows = [dict(r) for r in db.execute(calif_sql, {"estudiante_id": student_id}).mappings().all()]
 
     promedio_val = None
     if calif_rows:
@@ -626,7 +737,7 @@ def get_estudiante_dashboard(
         ORDER BY h.dia_semana ASC, h.hora_inicio ASC
         LIMIT 5
     """)
-    h_rows = db.execute(horario_sql, {"estudiante_id": user_id}).mappings().all()
+    h_rows = db.execute(horario_sql, {"estudiante_id": student_id}).mappings().all()
     for hr in h_rows:
         h_ini = hr["hora_inicio"].strftime("%H:%M") if hr["hora_inicio"] else "08:00"
         h_fin = hr["hora_fin"].strftime("%H:%M") if hr["hora_fin"] else "09:30"
@@ -653,8 +764,70 @@ def get_estudiante_dashboard(
         ORDER BY p.id DESC
         LIMIT 1
     """)
-    plan_row = db.execute(plan_sql, {"estudiante_id": user_id}).mappings().first()
+    plan_row = db.execute(plan_sql, {"estudiante_id": student_id}).mappings().first()
     saldo_num = float(plan_row["saldo"]) if (plan_row and plan_row.get("saldo") is not None) else 0.0
+
+    # Avisos dinámicos para el panel del estudiante.
+    notificaciones = []
+    calificaciones_recientes = db.execute(text("""
+        SELECT c.id, c.tipo_nota, c.valor, c.fecha_registro, a.nombre AS materia
+        FROM sgetecba.calificaciones c
+        JOIN sgetecba.inscripciones i ON i.id = c.inscripcion_id
+        JOIN sgetecba.ofertas_asignaturas oa ON oa.id = i.oferta_asignatura_id
+        JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+        WHERE i.estudiante_id = :estudiante_id
+          AND i.activo = TRUE AND i.eliminado_en IS NULL
+          AND c.activo = TRUE
+          AND c.eliminado_en IS NULL
+        ORDER BY c.fecha_registro DESC, c.id DESC
+    """), {"estudiante_id": student_id}).mappings().all()
+    for cal in calificaciones_recientes:
+        nota = float(cal["valor"] or 0)
+        notificaciones.append({
+            "id": f"nota-{cal['id']}",
+            "tipo": "CALIFICACION",
+            "titulo": "Se publicó una calificación",
+            "descripcion": f"{cal['materia']}: {cal['tipo_nota']} — nota {nota:g}.",
+            "fecha": cal["fecha_registro"].strftime("%d/%m/%Y") if cal["fecha_registro"] else "Reciente",
+            "color": "#2563eb",
+            "destino": "/estudiantes/calificaciones",
+        })
+
+    desglose_table_exists = db.execute(
+        text("SELECT to_regclass('sgetecba.desglose_notas')")
+    ).scalar()
+    if desglose_table_exists:
+        desglose_rows = db.execute(text("""
+            SELECT d.oferta_asignatura_id, d.estudiante_id, a.nombre AS materia,
+                   d.p1_json, d.p2_json, d.p3_json, d.ef_json,
+                   d.p1_locked, d.p2_locked, d.p3_locked, d.ef_locked,
+                   d.actualizado_en
+            FROM sgetecba.desglose_notas d
+            JOIN sgetecba.ofertas_asignaturas oa ON oa.id = d.oferta_asignatura_id
+            JOIN sgetecba.asignaturas a ON a.id = oa.asignatura_id
+            WHERE d.estudiante_id = :estudiante_id
+              AND (d.p1_locked OR d.p2_locked OR d.p3_locked OR d.ef_locked)
+              AND EXISTS (
+                  SELECT 1
+                  FROM sgetecba.inscripciones i
+                  WHERE i.estudiante_id = d.estudiante_id
+                    AND i.oferta_asignatura_id = d.oferta_asignatura_id
+                    AND i.activo = TRUE
+                    AND i.eliminado_en IS NULL
+              )
+            ORDER BY d.actualizado_en DESC, a.nombre
+        """), {"estudiante_id": student_id}).mappings().all()
+        notificaciones.extend(_build_partial_grade_notifications(desglose_rows))
+
+    if plan_row:
+        items_aviso = db.execute(text("""
+            SELECT id, nro_cuota, descripcion, fecha_vencimiento, monto,
+                   monto_pagado, monto_beca, monto_descuento
+            FROM sgetecba.plan_pago_items
+            WHERE plan_id = :plan_id
+            ORDER BY fecha_vencimiento ASC NULLS LAST, orden ASC, nro_cuota ASC
+        """), {"plan_id": plan_row["id"]}).mappings().all()
+        notificaciones.extend(_build_cuota_notifications(items_aviso, date.today()))
 
     nombres_completos = str(est_row.get("nombres") or est_row.get("nombre_completo") or "Estudiante").strip()
     primer_nombre = nombres_completos.split()[0].capitalize()
@@ -694,15 +867,7 @@ def get_estudiante_dashboard(
         },
         "proximas_clases": proximas_clases,
         "ultimas_calificaciones": ultimas_calificaciones,
-        "notificaciones": [
-            {
-                "id": 1,
-                "titulo": "Inicio de Semestre",
-                "descripcion": "Bienvenido al periodo académico en TECBA.",
-                "fecha": "Gestión 2026",
-                "color": "#ea580c"
-            }
-        ]
+        "notificaciones": notificaciones,
     }
 
 

@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from math import ceil
 from typing import Any, Literal, Optional
@@ -28,9 +29,15 @@ from app.schemas.common import (
 )
 from app.services.asistencias_pdf import generar_pdf_asistencias
 from app.services.asistencias_filtros import build_asistencia_filtros
-from app.services.planilla_libro import generar_planilla_libro, generar_historial_libro
+from app.services.planilla_libro import (
+    generar_planilla_libro,
+    generar_historial_libro,
+    generar_historial_libro_excel,
+    generar_historiales_libro_excel,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _ROLES_LECTURA   = ATTENDANCE_READ_ROLES
 _ROLES_ESCRITURA = ATTENDANCE_WRITE_ROLES
@@ -131,6 +138,41 @@ def historial_libro_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": "inline; filename=historial_asistencia.pdf"},
+    )
+
+
+@router.get("/historial-libro/excel")
+def historial_libro_excel(
+    oferta_asignatura_id: int | None = Query(default=None),
+    oferta_asignatura_ids: list[int] | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*_ROLES_LECTURA)),
+) -> Response:
+    """Excel del historial detallado, con una columna por fecha de clase."""
+    ids = oferta_asignatura_ids or ([oferta_asignatura_id] if oferta_asignatura_id is not None else [])
+    try:
+        excel_bytes = (
+            generar_historiales_libro_excel(db=db, oferta_asignatura_ids=ids)
+            if len(ids) > 1
+            else generar_historial_libro_excel(db=db, oferta_asignatura_id=ids[0])
+            if ids
+            else b""
+        )
+    except Exception as exc:
+        logger.exception("No se pudo generar el historial de asistencia Excel para ofertas %s", ids)
+        raise HTTPException(status_code=500, detail="No se pudo generar el Excel del historial de asistencia.") from exc
+    if not excel_bytes:
+        raise HTTPException(status_code=404, detail="Oferta no encontrada.")
+    return Response(
+        content=excel_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=historial_asistencia_oferta_{ids[0]}.xlsx"
+                if len(ids) == 1
+                else "attachment; filename=historial_asistencias.xlsx"
+            )
+        },
     )
 
 
