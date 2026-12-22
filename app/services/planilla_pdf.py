@@ -1,5 +1,6 @@
 import io
 from datetime import date
+from html import escape
 from pathlib import Path
 
 from reportlab.lib import colors
@@ -15,6 +16,19 @@ from app.services.pdf_utils import (
 )
 
 _PW = landscape(A4)[0] - 3 * cm  # usable width: 1.5 cm margins each side
+
+
+def _marca_asistencia(codigo: str | None, nombre: str | None) -> str:
+    estado = f"{codigo or ''} {nombre or ''}".upper()
+    if "PRESENT" in estado:
+        return "P"
+    if "AUSENT" in estado or "FALTA" in estado:
+        return "F"
+    if "TARD" in estado or "RETRAS" in estado:
+        return "R"
+    if "LICEN" in estado or "JUSTIF" in estado:
+        return "L"
+    return ""
 
 
 def _cabecera_nomina(oferta, horarios_str: str, total_alumnos: int, pw: float) -> list:
@@ -231,7 +245,7 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
     """), {"oid": oferta_id}).mappings().all()
 
     sesiones_rows = db.execute(text("""
-        SELECT fecha_clase, hora_inicio, hora_fin
+        SELECT id, fecha_clase, hora_inicio, hora_fin
         FROM sgetecba.sesiones_asistencia
         WHERE oferta_asignatura_id = :oid
           AND eliminado_en IS NULL
@@ -248,6 +262,7 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
 
     alumnos = db.execute(text("""
         SELECT
+            e.id AS estudiante_id,
             ROW_NUMBER() OVER (ORDER BY e.nombre_completo ASC) AS nro,
             COALESCE(e.codigo_estudiante, '') AS codigo,
             COALESCE(e.nombre_completo, CONCAT(e.nombres, ' ', e.apellido_paterno)) AS nombre_completo,
@@ -258,7 +273,26 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
           AND i.eliminado_en IS NULL
           AND i.activo = true
         ORDER BY e.nombre_completo ASC
-    """), {"oid": oferta_id}).all()
+    """), {"oid": oferta_id}).mappings().all()
+
+    session_ids = [int(row["id"]) for row in sesiones]
+    estudiante_ids = [int(row["estudiante_id"]) for row in alumnos]
+    detalles = []
+    if session_ids and estudiante_ids:
+        detalles = db.execute(text("""
+            SELECT da.estudiante_id, da.sesion_asistencia_id,
+                   da.observacion, ea.codigo, ea.nombre AS estado,
+                   ea.cuenta_como_falta
+            FROM sgetecba.detalle_asistencia da
+            LEFT JOIN sgetecba.estados_asistencia ea ON ea.id = da.estado_asistencia_id
+            WHERE da.eliminado_en IS NULL
+              AND da.estudiante_id = ANY(:estudiante_ids)
+              AND da.sesion_asistencia_id = ANY(:session_ids)
+        """), {"estudiante_ids": estudiante_ids, "session_ids": session_ids}).mappings().all()
+    asistencia_por_celda = {
+        (int(row["estudiante_id"]), int(row["sesion_asistencia_id"])): row
+        for row in detalles
+    }
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -270,6 +304,65 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
         bottomMargin=1.2 * cm,
     )
     pw = landscape(A4)[0] - 2.4 * cm
+
+    def fila_asistencia(alumno, bloque_sesiones):
+        marks = []
+        observaciones = []
+        marcados = 0
+        cuentan_presentes = 0
+        conteos = {"P": 0, "F": 0, "R": 0, "L": 0}
+        for session in sesiones:
+            detail = asistencia_por_celda.get((int(alumno["estudiante_id"]), int(session["id"])))
+            marca = _marca_asistencia(detail["codigo"], detail["estado"]) if detail else ""
+            if marca:
+                conteos[marca] += 1
+                marcados += 1
+                if detail["cuenta_como_falta"] is False:
+                    cuentan_presentes += 1
+            if detail and detail["observacion"]:
+                fecha_obs = session["fecha_clase"].strftime("%d/%m/%Y") if session["fecha_clase"] else ""
+                observaciones.append(f"{fecha_obs}: {detail['observacion']}")
+        for session in bloque_sesiones:
+            detail = asistencia_por_celda.get((int(alumno["estudiante_id"]), int(session["id"])))
+            marks.append(_marca_asistencia(detail["codigo"], detail["estado"]) if detail else "")
+        porcentaje = round(cuentan_presentes * 100 / marcados) if marcados else 0
+        resumen = f"P:{conteos['P']} F:{conteos['F']} R:{conteos['R']} L:{conteos['L']} · {porcentaje}%"
+        if observaciones:
+            resumen += "<br/>" + "<br/>".join(escape(obs) for obs in observaciones)
+        resumen_cell = Paragraph(
+            resumen,
+            ParagraphStyle("resumen_asistencia", fontName="Helvetica", fontSize=6, leading=7),
+        )
+        return [str(alumno["nro"]), str(alumno["ci"]), str(alumno["codigo"]), str(alumno["nombre_completo"])] + marks + [resumen_cell]
+
+    def fila_planilla(alumno, bloque_sesiones):
+        row = fila_asistencia(alumno, bloque_sesiones)
+        resumen_cell = row.pop()
+        row.extend([""] * (NUM_CASILLAS - len(bloque_sesiones)))
+        row.append(resumen_cell)
+        return row
+
+    def colorear_marcas(tabla, bloque_sesiones):
+        fondos = {
+            "P": colors.HexColor("#22a06b"),
+            "F": colors.HexColor("#d9534f"),
+            "R": colors.HexColor("#e6ad25"),
+            "L": colors.HexColor("#4f81bd"),
+        }
+        comandos = []
+        for fila_idx, alumno in enumerate(alumnos, start=2):
+            for sesion_idx, session in enumerate(bloque_sesiones):
+                detail = asistencia_por_celda.get((int(alumno["estudiante_id"]), int(session["id"])))
+                marca = _marca_asistencia(detail["codigo"], detail["estado"]) if detail else ""
+                if marca in fondos:
+                    columna_idx = 4 + sesion_idx
+                    comandos.extend([
+                        ("BACKGROUND", (columna_idx, fila_idx), (columna_idx, fila_idx), fondos[marca]),
+                        ("TEXTCOLOR", (columna_idx, fila_idx), (columna_idx, fila_idx), colors.white),
+                        ("FONTNAME", (columna_idx, fila_idx), (columna_idx, fila_idx), "Helvetica-Bold"),
+                    ])
+        if comandos:
+            tabla.setStyle(TableStyle(comandos))
 
     elementos = []
     NEGRO = colors.HexColor("#111827")
@@ -327,29 +420,33 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
         ("Inscritos", f"{len(alumnos)} estudiantes"),
     ], pw)
 
-    NUM_CASILLAS = 10
+    NUM_CASILLAS = 8
     cabecera_fila1 = ["#", "Cédula", "Código", "Nombres y Apellidos"] + [f"Clase {i+1}" for i in range(NUM_CASILLAS)] + ["Obs / %"]
     fechas_clase = [
-        sesion["fecha_clase"].strftime("%d/%m/%Y") if sesion and sesion["fecha_clase"] else ""
+        Paragraph(
+            sesion["fecha_clase"].strftime("%d/%m/%Y") if sesion and sesion["fecha_clase"] else "",
+            ParagraphStyle("fecha_clase_planilla", fontName="Helvetica-Bold", fontSize=5.8, leading=6.5, alignment=1),
+        )
         for sesion in sesiones[:NUM_CASILLAS]
     ]
     fechas_clase.extend([""] * (NUM_CASILLAS - len(fechas_clase)))
     cabecera_fila2 = ["", "", "", "Fecha de clase:"] + fechas_clase + [""]
 
     filas = [cabecera_fila1, cabecera_fila2]
+    bloque_inicial = sesiones[:NUM_CASILLAS]
     for r in alumnos:
-        filas.append([str(r[0]), str(r[3]), str(r[1]), str(r[2])] + ["" for _ in range(NUM_CASILLAS)] + [""])
+        filas.append(fila_planilla(r, bloque_inicial))
 
     if not alumnos:
         filas.append(["—", "—", "—", "No existen estudiantes matriculados en esta asignatura todavía."] + ["" for _ in range(NUM_CASILLAS)] + [""])
 
-    col_w = [0.8 * cm, 2.2 * cm, 2.2 * cm, 7.5 * cm] + [1.2 * cm for _ in range(NUM_CASILLAS)] + [2.0 * cm]
+    col_w = [0.8 * cm, 1.8 * cm, 1.8 * cm, 6.4 * cm] + [1.3 * cm for _ in range(NUM_CASILLAS)] + [5.5 * cm]
 
     tabla = Table(filas, colWidths=col_w, repeatRows=2)
     tabla.setStyle(TableStyle([
         ("FONTNAME",       (0, 0), (-1, 1), "Helvetica-Bold"),
-        ("FONTSIZE",       (0, 0), (-1, -1), 7.5),
-        ("FONTSIZE",       (4, 1), (3 + NUM_CASILLAS, 1), 6.5),
+        ("FONTSIZE",       (0, 0), (-1, -1), 7),
+        ("FONTSIZE",       (4, 1), (3 + NUM_CASILLAS, 1), 5.8),
         ("BACKGROUND",     (0, 0), (-1, 0), NEGRO),
         ("TEXTCOLOR",      (0, 0), (-1, 0), colors.white),
         ("BACKGROUND",     (0, 1), (-1, 1), colors.HexColor("#F1F5F9")),
@@ -361,8 +458,11 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
         ("GRID",           (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
         ("TOPPADDING",     (0, 0), (-1, -1), 3),
         ("BOTTOMPADDING",  (0, 0), (-1, -1), 3),
+        ("LEFTPADDING",    (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING",   (0, 0), (-1, -1), 2),
         ("MINROWHEIGHT",   (0, 2), (-1, -1), 0.65 * cm),
     ]))
+    colorear_marcas(tabla, bloque_inicial)
     elementos.append(tabla)
 
     for inicio_sesiones in range(NUM_CASILLAS, len(sesiones), NUM_CASILLAS):
@@ -370,7 +470,10 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
         elementos.extend(_cabecera_nomina(oferta, horarios_str, len(alumnos), pw))
         bloque = sesiones[inicio_sesiones:inicio_sesiones + NUM_CASILLAS]
         fechas_bloque = [
-            sesion["fecha_clase"].strftime("%d/%m/%Y") if sesion["fecha_clase"] else ""
+            Paragraph(
+                sesion["fecha_clase"].strftime("%d/%m/%Y") if sesion["fecha_clase"] else "",
+                ParagraphStyle("fecha_clase_planilla_extra", fontName="Helvetica-Bold", fontSize=5.8, leading=6.5, alignment=1),
+            )
             for sesion in bloque
         ]
         fechas_bloque.extend([""] * (NUM_CASILLAS - len(fechas_bloque)))
@@ -381,12 +484,12 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
             ["", "", "", "Fecha de clase:"] + fechas_bloque + [""],
         ]
         filas_bloque = cabecera_bloque + [
-            [str(alumno[0]), str(alumno[3]), str(alumno[1]), str(alumno[2])] + [""] * NUM_CASILLAS + [""]
+            fila_planilla(alumno, bloque)
             for alumno in alumnos
         ]
         tabla_bloque = Table(
             filas_bloque,
-            colWidths=[0.8 * cm, 2.2 * cm, 2.2 * cm, 7.5 * cm] + [1.2 * cm] * NUM_CASILLAS + [2.0 * cm],
+            colWidths=[0.8 * cm, 1.8 * cm, 1.8 * cm, 6.4 * cm] + [1.3 * cm] * NUM_CASILLAS + [5.5 * cm],
             repeatRows=2,
         )
         tabla_bloque.setStyle(TableStyle([
@@ -405,9 +508,12 @@ def generar_planilla_asistencia_oferta(db: Session, oferta_id: int) -> bytes:
             ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
             ("TOPPADDING", (0, 0), (-1, -1), 3),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("LEFTPADDING", (0, 0), (-1, -1), 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2),
             ("MINROWHEIGHT", (0, 1), (-1, 1), 0.6 * cm),
             ("MINROWHEIGHT", (0, 2), (-1, -1), 0.65 * cm),
         ]))
+        colorear_marcas(tabla_bloque, bloque)
         elementos.append(tabla_bloque)
 
     elementos.append(Spacer(1, 0.6 * cm))
