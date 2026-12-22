@@ -191,3 +191,14 @@ async def importar_notas_csv(
 
     db.commit()
     return {"insertados": insertados}
+
+
+@router.delete("")
+def limpiar_notas_finales(
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(ROLE_ADMIN)),
+) -> dict:
+    """Elimina todas las notas finales cargadas en sgetecba.notas_finales."""
+    res = db.execute(text("DELETE FROM sgetecba.notas_finales"))
+    db.commit()
+    return {"ok": True, "eliminados": res.rowcount or 0}

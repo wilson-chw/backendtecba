@@ -6,7 +6,7 @@ from typing import Any, Mapping, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -277,12 +277,66 @@ def get_registradores_catalogo(
     return [dict(r) for r in rows]
 
 
+class EstadoEstudianteUpdate(BaseModel):
+    nombre: str = Field(..., min_length=1, max_length=100)
+
+
 @router.get("/estados", response_model=list[EstadoEstudianteRead])
 def get_estados_estudiante(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
 ) -> list[EstadoEstudianteRead]:
     return list_estados_estudiante(db=db)
+
+
+@router.put("/estados/{estado_id}", response_model=EstadoEstudianteRead)
+def editar_nombre_estado_estudiante(
+    estado_id: int,
+    payload: EstadoEstudianteUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(*ACADEMIC_WRITE_ROLES)),
+) -> EstadoEstudianteRead:
+    nombre_limpio = payload.nombre.strip()
+    if not nombre_limpio:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El nombre del estado no puede estar vacío.",
+        )
+
+    existente = db.execute(
+        text("SELECT id FROM sgetecba.estados_estudiante WHERE id = :id"),
+        {"id": estado_id},
+    ).first()
+    if not existente:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Estado de estudiante no encontrado.",
+        )
+
+    duplicado = db.execute(
+        text("""
+            SELECT id FROM sgetecba.estados_estudiante
+            WHERE LOWER(TRIM(nombre)) = LOWER(:nombre) AND id <> :id
+        """),
+        {"nombre": nombre_limpio, "id": estado_id},
+    ).first()
+    if duplicado:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ya existe otro estado con ese nombre.",
+        )
+
+    row = db.execute(
+        text("""
+            UPDATE sgetecba.estados_estudiante
+            SET nombre = :nombre
+            WHERE id = :id
+            RETURNING id, nombre
+        """),
+        {"nombre": nombre_limpio, "id": estado_id},
+    ).mappings().one()
+    db.commit()
+    return EstadoEstudianteRead(id=row["id"], nombre=row["nombre"])
 
 
 @router.get("", response_model=PaginatedResponse[EstudianteRead])
