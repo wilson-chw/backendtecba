@@ -1,18 +1,24 @@
 import csv
 import io
-from typing import Optional
+import json
+import logging
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.deps import require_roles
 from app.core.roles import ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 NOTAS_ROLES = (ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO)
+LOTE_INSERT = 500
 
 
 @router.get("")
@@ -128,69 +134,179 @@ def listar_notas_finales(
     }
 
 
-@router.post("/importar")
-async def importar_notas_csv(
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
-    _: dict = Depends(require_roles(ROLE_ADMIN)),
-) -> dict:
-    """Importa notas finales desde un archivo CSV (ci_student, cod_subject, nota_final, gestion, periodo)."""
-    raw = await file.read()
+def _evento_ndjson(payload: dict) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _parsear_notas_csv(raw: bytes) -> list[dict]:
+    """Decodifica y valida el CSV, devolviendo las filas normalizadas."""
     try:
         content = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         content = raw.decode("latin-1", errors="ignore")
 
-    reader = csv.DictReader(io.StringIO(content))
-    if not reader.fieldnames:
+    if not content.strip():
         raise HTTPException(status_code=400, detail="El archivo CSV está vacío.")
 
-    est_map = {
-        (r[1] or "").strip(): int(r[0])
-        for r in db.execute(text("SELECT id, cedula_identidad FROM sgetecba.estudiantes WHERE eliminado_en IS NULL AND cedula_identidad IS NOT NULL")).all()
-    }
-    asig_map = {
-        (r[1] or "").strip().upper(): int(r[0])
-        for r in db.execute(text("SELECT id, codigo FROM sgetecba.asignaturas WHERE eliminado_en IS NULL AND codigo IS NOT NULL")).all()
-    }
+    primera_linea = content.splitlines()[0] if content.splitlines() else ""
+    delimiter = ";" if primera_linea.count(";") > primera_linea.count(",") else ","
 
-    insertados = 0
+    reader = csv.DictReader(io.StringIO(content), delimiter=delimiter)
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="El archivo CSV no tiene encabezados.")
+
+    reader.fieldnames = [
+        (nombre or "").strip().lstrip("\ufeff").lower()
+        for nombre in reader.fieldnames
+    ]
+    campos = set(reader.fieldnames)
+    if not ({"ci_student", "ci", "cedula", "cedula_identidad"} & campos):
+        raise HTTPException(
+            status_code=400,
+            detail="El CSV no contiene la columna de cédula (ci_student).",
+        )
+    if not ({"cod_subject", "codigo_materia", "codigo", "cod_asignatura"} & campos):
+        raise HTTPException(
+            status_code=400,
+            detail="El CSV no contiene la columna de código de asignatura (cod_subject).",
+        )
+    if not ({"nota_final", "nota"} & campos):
+        raise HTTPException(
+            status_code=400,
+            detail="El CSV no contiene la columna de nota (nota_final).",
+        )
+
+    filas: list[dict] = []
     for row in reader:
-        ci = (row.get("ci_student") or row.get("ci") or "").strip()
-        cod = (row.get("cod_subject") or row.get("codigo_materia") or "").strip().upper()
+        ci = (row.get("ci_student") or row.get("ci") or row.get("cedula") or row.get("cedula_identidad") or "").strip()
+        cod = (row.get("cod_subject") or row.get("codigo_materia") or row.get("codigo") or row.get("cod_asignatura") or "").strip().upper()
         if not ci or not cod:
             continue
+        texto_nota = (row.get("nota_final") or row.get("nota") or "").strip().replace(",", ".")
         try:
-            nota = float(row.get("nota_final") or row.get("nota") or 0)
+            nota = float(texto_nota) if texto_nota else 0.0
         except ValueError:
             nota = 0.0
         gestion = (row.get("gestion") or "").strip() or None
         periodo = (row.get("periodo") or "").strip() or None
-        estado = "APROBADO" if nota >= 51 else "REPROBADO"
+        filas.append({
+            "ci": ci,
+            "cod": cod,
+            "nota": nota,
+            "gestion": gestion,
+            "periodo": periodo,
+            "estado": "APROBADO" if nota >= 51 else "REPROBADO",
+        })
 
-        res = db.execute(
-            text("""
-                INSERT INTO sgetecba.notas_finales
-                    (estudiante_id, asignatura_id, ci_student, cod_subject, gestion, periodo, nota_final, estado, origen)
-                VALUES
-                    (:eid, :aid, :ci, :cod, :gestion, :periodo, :nota, :estado, 'CSV')
-                ON CONFLICT DO NOTHING
-            """),
-            {
-                "eid": est_map.get(ci),
-                "aid": asig_map.get(cod),
-                "ci": ci,
-                "cod": cod,
-                "gestion": gestion,
-                "periodo": periodo,
-                "nota": nota,
-                "estado": estado,
-            },
-        )
-        insertados += res.rowcount or 0
+    if not filas:
+        raise HTTPException(status_code=400, detail="El CSV no contiene filas válidas para importar.")
+    return filas
 
-    db.commit()
-    return {"insertados": insertados}
+
+def _stream_importacion(filas: list[dict]) -> Iterator[bytes]:
+    """Inserta las notas por lotes y emite el avance fila por fila (NDJSON)."""
+    db = SessionLocal()
+    try:
+        est_map = {
+            (r[1] or "").strip(): (int(r[0]), (r[2] or "").strip())
+            for r in db.execute(text(
+                "SELECT id, cedula_identidad, nombre_completo FROM sgetecba.estudiantes "
+                "WHERE eliminado_en IS NULL AND cedula_identidad IS NOT NULL"
+            )).all()
+        }
+        asig_map = {
+            (r[1] or "").strip().upper(): int(r[0])
+            for r in db.execute(text(
+                "SELECT id, codigo FROM sgetecba.asignaturas "
+                "WHERE eliminado_en IS NULL AND codigo IS NOT NULL"
+            )).all()
+        }
+
+        total = len(filas)
+        yield _evento_ndjson({"type": "start", "total": total})
+
+        insertados = 0
+        for inicio in range(0, total, LOTE_INSERT):
+            lote = filas[inicio:inicio + LOTE_INSERT]
+            placeholders: list[str] = []
+            params: dict = {}
+            for j, fila in enumerate(lote):
+                est = est_map.get(fila["ci"])
+                asig_id = asig_map.get(fila["cod"])
+                fila["eid"] = est[0] if est else None
+                fila["nombre"] = est[1] if est else ""
+                fila["aid"] = asig_id
+                placeholders.append(
+                    f"(:est{j}, :asig{j}, :ci{j}, :cod{j}, :ges{j}, :per{j}, :nota{j}, :estado{j}, 'CSV')"
+                )
+                params[f"est{j}"] = fila["eid"]
+                params[f"asig{j}"] = asig_id
+                params[f"ci{j}"] = fila["ci"]
+                params[f"cod{j}"] = fila["cod"]
+                params[f"ges{j}"] = fila["gestion"]
+                params[f"per{j}"] = fila["periodo"]
+                params[f"nota{j}"] = fila["nota"]
+                params[f"estado{j}"] = fila["estado"]
+
+            res = db.execute(
+                text(
+                    "INSERT INTO sgetecba.notas_finales "
+                    "(estudiante_id, asignatura_id, ci_student, cod_subject, gestion, periodo, nota_final, estado, origen) "
+                    "VALUES " + ", ".join(placeholders) + " ON CONFLICT DO NOTHING"
+                ),
+                params,
+            )
+            insertados += res.rowcount or 0
+
+            for k, fila in enumerate(lote, start=inicio + 1):
+                yield _evento_ndjson({
+                    "type": "progress",
+                    "processed": k,
+                    "total": total,
+                    "insertados": insertados,
+                    "ci": fila["ci"],
+                    "estudiante": fila["nombre"],
+                    "encontrado": fila["eid"] is not None,
+                    "asignatura": fila["cod"],
+                    "asignatura_encontrada": fila["aid"] is not None,
+                    "nota": fila["nota"],
+                    "gestion": fila["gestion"] or "",
+                })
+
+        db.commit()
+        yield _evento_ndjson({
+            "type": "done",
+            "total": total,
+            "insertados": insertados,
+            "duplicados": total - insertados,
+        })
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.exception("Error al importar notas CSV")
+        yield _evento_ndjson({
+            "type": "error",
+            "message": f"Error al procesar el archivo: {exc}",
+        })
+    finally:
+        db.close()
+
+
+@router.post("/importar")
+async def importar_notas_csv(
+    file: UploadFile = File(...),
+    _: dict = Depends(require_roles(*NOTAS_ROLES)),
+) -> StreamingResponse:
+    """Importa notas finales desde un CSV y transmite el avance en tiempo real (NDJSON)."""
+    raw = await file.read()
+    filas = _parsear_notas_csv(raw)
+    return StreamingResponse(
+        _stream_importacion(filas),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.delete("")

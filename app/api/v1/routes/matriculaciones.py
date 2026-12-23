@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import date
 from math import ceil
 
@@ -613,6 +614,144 @@ def ficha_matricula_estudiante(
         key=lambda g: (g["fecha_inicio"] or "", g["periodo_id"]),
         reverse=True,
     )
+
+    # Notas históricas importadas (sgetecba.notas_finales) que no tienen inscripción
+    # en el sistema. Se agrupan por gestión y carrera para mostrarlas en la ficha.
+    ci_est = (est.get("cedula_identidad") or "").strip()
+    hist_rows = db.execute(text("""
+        SELECT
+            nf.id,
+            nf.asignatura_id,
+            nf.carrera_id,
+            COALESCE(a.nombre, nf.cod_subject, 'Sin Asignatura') AS asignatura_nombre,
+            COALESCE(a.codigo, nf.cod_subject, '')               AS asignatura_codigo,
+            COALESCE(c.nombre, nf.cod_career, :carrera_default, 'Sin Carrera') AS carrera_nombre,
+            COALESCE(NULLIF(TRIM(nf.gestion), ''), 'Histórico')  AS gestion,
+            nf.nota_final,
+            nf.estado
+        FROM sgetecba.notas_finales nf
+        LEFT JOIN sgetecba.asignaturas a ON a.id = nf.asignatura_id
+        LEFT JOIN sgetecba.carreras c ON c.id = nf.carrera_id
+        WHERE nf.eliminado_en IS NULL
+          AND (
+              nf.estudiante_id = :eid
+              OR (
+                  nf.estudiante_id IS NULL
+                  AND :ci <> ''
+                  AND TRIM(COALESCE(nf.ci_student, '')) = :ci
+              )
+          )
+        ORDER BY nf.id
+    """), {
+        "eid": estudiante_id,
+        "ci": ci_est,
+        "carrera_default": est.get("carrera_nombre") or "Sin Carrera",
+    }).mappings().all()
+
+    hist_map: dict[str, dict] = {}
+    for r in hist_rows:
+        gestion_label = str(r["gestion"] or "Histórico").strip() or "Histórico"
+        asignatura_nombre = r["asignatura_nombre"] or "Sin Asignatura"
+        carrera_nombre = r["carrera_nombre"] or "Sin Carrera"
+        nota = float(r["nota_final"]) if r["nota_final"] is not None else None
+        estado_nf = str(r["estado"] or "").strip().upper()
+        if estado_nf == "APROBADO":
+            aprobado: bool | None = True
+        elif estado_nf == "REPROBADO":
+            aprobado = False
+        elif nota is not None:
+            aprobado = calcular_aprobado(nota, carrera_nombre, asignatura_nombre)
+        else:
+            aprobado = None
+        estado = (
+            "APROBADO"
+            if aprobado is True
+            else ("REPROBADO" if aprobado is False else "SIN NOTA")
+        )
+
+        if gestion_label not in hist_map:
+            hist_map[gestion_label] = {
+                "periodo_id": 0,
+                "periodo_codigo": gestion_label,
+                "periodo_nombre": gestion_label,
+                "periodo_activo": False,
+                "periodo_actual": False,
+                "fecha_inicio": None,
+                "fecha_fin": None,
+                "carreras_map": {},
+            }
+        gestion = hist_map[gestion_label]
+
+        carrera_id = (
+            r["carrera_id"]
+            if r["carrera_id"] is not None
+            else (est.get("carrera_id") if est.get("carrera_id") is not None else 0)
+        )
+        if carrera_id not in gestion["carreras_map"]:
+            gestion["carreras_map"][carrera_id] = {
+                "carrera_id": r["carrera_id"] if r["carrera_id"] is not None else est.get("carrera_id"),
+                "carrera_nombre": carrera_nombre,
+                "materias": [],
+            }
+        gestion["carreras_map"][carrera_id]["materias"].append({
+            "inscripcion_id": -int(r["id"]),
+            "oferta_asignatura_id": 0,
+            "asignatura_id": (
+                int(r["asignatura_id"])
+                if r["asignatura_id"] is not None
+                else -int(r["id"])
+            ),
+            "asignatura_codigo": (r["asignatura_codigo"] or "").strip(),
+            "asignatura_nombre": asignatura_nombre,
+            "nivel_nombre": "Histórico",
+            "turno_nombre": "",
+            "grupo_codigo": "",
+            "nota_final": nota,
+            "tipo_nota": "HISTORICO",
+            "aprobado": aprobado,
+            "estado": estado,
+        })
+
+    def _clave_gestion_historica(label: str) -> tuple[int, int]:
+        value = (label or "").upper()
+        years = re.findall(r"(20\d{2})", value)
+        year = int(years[-1]) if years else 0
+        if not year:
+            match = re.search(r"(?<!\d)(\d{2})(?!\d)", value)
+            if match:
+                short = int(match.group(1))
+                if 10 <= short <= 40:
+                    year = 2000 + short
+        semester = 0
+        if re.search(r"\bIII\b", value):
+            semester = 3
+        elif re.search(r"\bII\b", value) or value.startswith("II-"):
+            semester = 2
+        elif re.search(r"\bI\b", value) or value.startswith("I-"):
+            semester = 1
+        return (year, semester)
+
+    hist_gestiones = sorted(
+        hist_map.items(),
+        key=lambda item: _clave_gestion_historica(item[0]),
+        reverse=True,
+    )
+    for idx, (_, gestion) in enumerate(hist_gestiones):
+        carreras_map = gestion.pop("carreras_map")
+        carreras = []
+        todas_materias = []
+        for car in carreras_map.values():
+            car["materias"].sort(
+                key=lambda m: (m["asignatura_codigo"] or "ZZZZ", m["asignatura_nombre"])
+            )
+            car["resumen"] = _resumen(car["materias"])
+            todas_materias.extend(car["materias"])
+            carreras.append(car)
+        carreras.sort(key=lambda c: (c["carrera_nombre"] or ""))
+        gestion["periodo_id"] = -(idx + 1)
+        gestion["carreras"] = carreras
+        gestion["resumen"] = _resumen(todas_materias)
+        gestiones.append(gestion)
 
     return {
         "estudiante": {
