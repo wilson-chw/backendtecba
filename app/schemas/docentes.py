@@ -12,8 +12,8 @@ class DocenteCreate(BaseModel):
     phone: str | None = None
     correo: str | None = None
     profesion: str | None = None
-    nombre_usuario: str
-    password: str
+    nombre_usuario: str | None = None
+    password: str | None = None
 
 
 class DocenteUpdate(BaseModel):

@@ -205,8 +205,22 @@ def update_docente(db: Session, docente_id: int, data: DocenteUpdate) -> Docente
             if docente_row and docente_row["usuario_id"]:
                 update_u["uid"] = docente_row["usuario_id"]
         if update_u.get("uid"):
-            update_u["correo"] = correo
+            correo_norm = str(correo).strip().lower()
+            update_u["correo"] = correo_norm
             u_sets.append("correo = :correo")
+            # El usuario de acceso docente es su correo institucional.
+            login_tomado = db.execute(
+                text("""
+                    SELECT id FROM sgetecba.usuarios
+                    WHERE UPPER(nombre_usuario) = UPPER(:login)
+                      AND id <> :uid AND eliminado_en IS NULL
+                    LIMIT 1
+                """),
+                {"login": correo_norm, "uid": update_u["uid"]},
+            ).first()
+            if not login_tomado:
+                update_u["nombre_usuario"] = correo_norm
+                u_sets.append("nombre_usuario = :nombre_usuario")
 
     if u_sets and update_u.get("uid"):
         db.execute(

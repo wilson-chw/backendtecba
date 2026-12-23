@@ -552,7 +552,7 @@ def _cargar_historial_historico(
         estado_nf = str(nf["estado"] or "").strip().upper()
         if estado_nf == "APROBADO":
             aprobado: bool | None = True
-        elif estado_nf == "REPROBADO":
+        elif estado_nf in {"REPROBADO", "ABANDONO"}:
             aprobado = False
         elif nota is not None:
             aprobado = calcular_aprobado(
@@ -562,11 +562,14 @@ def _cargar_historial_historico(
             )
         else:
             aprobado = None
-        estado = (
-            "APROBADO"
-            if aprobado is True
-            else ("REPROBADO" if aprobado is False else "SIN NOTA")
-        )
+        if estado_nf == "ABANDONO":
+            estado = "ABANDONO"
+        elif aprobado is True:
+            estado = "APROBADO"
+        elif aprobado is False:
+            estado = "REPROBADO"
+        else:
+            estado = "SIN NOTA"
         grupos[gestion_label]["materias"].append(
             {
                 "key": f"nf:{int(nf['id'])}",

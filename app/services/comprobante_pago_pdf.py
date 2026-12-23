@@ -9,6 +9,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import (
     Image,
+    PageBreak,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -378,6 +379,33 @@ def _crear_bloque_comprobante(datos: Dict[str, Any], tipo_copia: str, ancho: flo
     return flowables
 
 
+def _resolver_documento_local(documento_url: str) -> Path | None:
+    """Devuelve la ruta local del documento de autorización si está almacenado en uploads."""
+    url = (documento_url or "").strip()
+    if not url:
+        return None
+    ruta = url.split("?", 1)[0].replace("\\", "/")
+    if "uploads/" in ruta:
+        rel = "uploads/" + ruta.split("uploads/", 1)[1]
+    elif ruta.startswith("/"):
+        rel = ruta.lstrip("/")
+    else:
+        return None
+    candidatos = [
+        Path.cwd() / rel,
+        Path.cwd() / "backend" / rel,
+        _ROOT_DIR / rel,
+        _ROOT_DIR / "backend" / rel,
+    ]
+    for candidato in candidatos:
+        try:
+            if candidato.is_file():
+                return candidato
+        except OSError:
+            continue
+    return None
+
+
 def generar_comprobante_pago_pdf(datos: Dict[str, Any]) -> bytes:
     """
     Genera el COMPROBANTE DE PAGO oficial en formato Letter/A4,
@@ -421,6 +449,59 @@ def generar_comprobante_pago_pdf(datos: Dict[str, Any]) -> bytes:
 
     # Copia 2: Estudiante
     story.extend(_crear_bloque_comprobante(datos, "COPIA ESTUDIANTE", ancho, num_pagos))
+
+    # Página adicional con la carta / autorización del descuento (si es una imagen local).
+    descuento_info = datos.get("descuento_info")
+    if descuento_info:
+        documento_url = str(descuento_info.get("documento_url") or "").strip()
+        documento_local = _resolver_documento_local(documento_url)
+        if documento_local and documento_local.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            try:
+                from PIL import Image as PILImage
+
+                with PILImage.open(documento_local) as imagen:
+                    w_px, h_px = imagen.size
+                max_ancho = ancho
+                max_alto = 590
+                aspect = (w_px / h_px) if h_px else 1.0
+                ancho_img = max_ancho
+                alto_img = ancho_img / aspect if aspect else max_alto
+                if alto_img > max_alto:
+                    alto_img = max_alto
+                    ancho_img = alto_img * aspect
+
+                styles = getSampleStyleSheet()
+                st_doc_titulo = ParagraphStyle(
+                    "_doc_auth_titulo",
+                    parent=styles["Normal"],
+                    fontName="Helvetica-Bold",
+                    fontSize=12,
+                    leading=14,
+                    alignment=1,
+                    textColor=NAVY,
+                )
+                st_doc_sub = ParagraphStyle(
+                    "_doc_auth_sub",
+                    parent=styles["Normal"],
+                    fontName="Helvetica",
+                    fontSize=7.5,
+                    leading=9.5,
+                    alignment=1,
+                    textColor=GRIS_TEXTO,
+                )
+                story.append(PageBreak())
+                story.append(Paragraph("DOCUMENTO DE AUTORIZACIÓN DEL DESCUENTO", st_doc_titulo))
+                story.append(Spacer(1, 4))
+                story.append(Paragraph(
+                    f"Comprobante: {escape(str(datos.get('grupo_comprobante') or '-'))} "
+                    f"&nbsp;&nbsp;|&nbsp;&nbsp; Descuento: {escape(_fmt(descuento_info.get('monto_descuento')))} "
+                    f"&nbsp;&nbsp;|&nbsp;&nbsp; Motivo: {escape(str(descuento_info.get('motivo') or '-'))}",
+                    st_doc_sub,
+                ))
+                story.append(Spacer(1, 12))
+                story.append(Image(str(documento_local), width=ancho_img, height=alto_img))
+            except Exception:
+                pass
 
     doc.build(story)
     return buf.getvalue()

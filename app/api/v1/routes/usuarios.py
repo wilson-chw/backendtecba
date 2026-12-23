@@ -328,11 +328,6 @@ def cambiar_password(
 
     if existing["rol_codigo"] == ROLE_ADMIN:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No se puede cambiar la contraseña de usuarios ADMIN.")
-    if existing["es_docente"]:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="El acceso docente usa la C.I. registrada como contraseña. Actualice la C.I. desde la ficha del docente.",
-        )
 
     db.execute(
         text("UPDATE sgetecba.usuarios SET hash_contrasena = :hash, actualizado_en = NOW() WHERE id = :uid"),

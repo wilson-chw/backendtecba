@@ -657,17 +657,20 @@ def ficha_matricula_estudiante(
         estado_nf = str(r["estado"] or "").strip().upper()
         if estado_nf == "APROBADO":
             aprobado: bool | None = True
-        elif estado_nf == "REPROBADO":
+        elif estado_nf in {"REPROBADO", "ABANDONO"}:
             aprobado = False
         elif nota is not None:
             aprobado = calcular_aprobado(nota, carrera_nombre, asignatura_nombre)
         else:
             aprobado = None
-        estado = (
-            "APROBADO"
-            if aprobado is True
-            else ("REPROBADO" if aprobado is False else "SIN NOTA")
-        )
+        if estado_nf == "ABANDONO":
+            estado = "ABANDONO"
+        elif aprobado is True:
+            estado = "APROBADO"
+        elif aprobado is False:
+            estado = "REPROBADO"
+        else:
+            estado = "SIN NOTA"
 
         if gestion_label not in hist_map:
             hist_map[gestion_label] = {

@@ -125,7 +125,7 @@ def generar_plantilla_docentes() -> bytes:
         "4. 'Expedido' corresponde al lugar de emisión del carnet (ejemplo: CB, LP, OR).",
         "5. El campo Activo acepta SI o NO.",
         "6. El Código docente es opcional; si se completa, no debe repetirse.",
-        "7. El docente ingresa al sistema con el correo registrado y su C.I. como contraseña.",
+        "7. El docente ingresa con su correo institucional como usuario; la contraseña inicial es ese mismo correo y puede cambiarla en su panel Mi perfil.",
         "8. Las cédulas, códigos o correos duplicados serán rechazados y se informarán al finalizar.",
         "9. Guarde el archivo en formato .xlsx antes de importarlo.",
     ]
@@ -259,23 +259,36 @@ def importar_docentes_excel(db: Session, file_bytes: bytes) -> dict[str, Any]:
             if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", correo):
                 raise ValueError("El correo electrónico no tiene un formato válido.")
 
-            # El login docente se valida por correo y C.I.
-            nombre_usuario = cedula
-            clave_acceso = cedula
+            # El acceso docente usa el correo institucional como usuario y
+            # contraseña inicial (luego el docente puede cambiarla en Mi perfil).
+            nombre_usuario = correo
+            clave_acceso = correo
             nombre_completo = f"{nombres} {apellidos}".strip()
 
-            # Buscar o crear usuario en sgetecba.usuarios
+            # Buscar o crear usuario en sgetecba.usuarios (por usuario o por correo)
             u_row = db.execute(
-                text("SELECT id, hash_contrasena FROM sgetecba.usuarios WHERE nombre_usuario = :u LIMIT 1"),
-                {"u": nombre_usuario},
+                text("""
+                    SELECT id, hash_contrasena FROM sgetecba.usuarios
+                    WHERE eliminado_en IS NULL
+                      AND (UPPER(nombre_usuario) = UPPER(:u) OR LOWER(correo) = LOWER(:correo))
+                    ORDER BY CASE WHEN UPPER(nombre_usuario) = UPPER(:u) THEN 0 ELSE 1 END, id
+                    LIMIT 1
+                """),
+                {"u": nombre_usuario, "correo": correo},
             ).first()
 
-            # Evitar colisión de correo en sgetecba.usuarios
+            # Evitar colisión de correo/usuario en sgetecba.usuarios
             correo_usuario = correo
+            uid_existente = u_row[0] if u_row else 0
             if correo_usuario:
                 colision_u = db.execute(
-                    text("SELECT id FROM sgetecba.usuarios WHERE LOWER(correo) = :c AND id != :uid LIMIT 1"),
-                    {"c": correo_usuario, "uid": u_row[0] if u_row else 0},
+                    text("""
+                        SELECT id FROM sgetecba.usuarios
+                        WHERE (LOWER(correo) = :c OR UPPER(nombre_usuario) = UPPER(:u))
+                          AND id != :uid AND eliminado_en IS NULL
+                        LIMIT 1
+                    """),
+                    {"c": correo_usuario, "u": nombre_usuario, "uid": uid_existente},
                 ).first()
                 if colision_u:
                     raise ValueError("El correo ya está asociado a otra cuenta de usuario.")
@@ -286,7 +299,8 @@ def importar_docentes_excel(db: Session, file_bytes: bytes) -> dict[str, Any]:
                 db.execute(
                     text("""
                         UPDATE sgetecba.usuarios
-                        SET nombre_completo = :nom,
+                        SET nombre_usuario = :nombre_usuario,
+                            nombre_completo = :nom,
                             correo = COALESCE(:correo, correo),
                             hash_contrasena = :hp,
                             activo = TRUE,
@@ -295,6 +309,7 @@ def importar_docentes_excel(db: Session, file_bytes: bytes) -> dict[str, Any]:
                         WHERE id = :uid
                     """),
                     {
+                        "nombre_usuario": nombre_usuario,
                         "nom": nombre_completo,
                         "correo": correo_usuario,
                         "hp": password_hash,

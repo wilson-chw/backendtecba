@@ -667,6 +667,20 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
             return f"{parts[2]}/{parts[1]}"
         return s or "—"
 
+    def _meses_txt(value: Any, color: str | None = None) -> str:
+        if isinstance(value, (list, tuple)):
+            items = [str(x).strip() for x in value if str(x).strip()]
+        elif value:
+            items = [str(value).strip()]
+        else:
+            items = []
+        if not items:
+            return "—"
+        texto = ", ".join(items)
+        if color:
+            return f"<font color='{color}'>{texto}</font>"
+        return texto
+
     def _agg(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         return {
             "total": len(items),
@@ -733,6 +747,7 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
     st_money    = _st("PMon", fontName="Helvetica", fontSize=6.3, leading=7.6, textColor=NEGRO, alignment=2)
     st_money_g  = _st("PMonG", fontName="Helvetica-Bold", fontSize=6.4, leading=7.6, textColor=VERDE, alignment=2)
     st_money_r  = _st("PMonR", fontName="Helvetica-Bold", fontSize=6.4, leading=7.6, textColor=ROJO, alignment=2)
+    st_meses    = _st("PMeses", fontName="Helvetica", fontSize=5.8, leading=6.9, textColor=NEGRO, alignment=1)
     st_group    = _st("PGrp", fontName="Helvetica-Bold", fontSize=6.8, leading=8.2, textColor=NAVY)
     st_kpi_lbl  = _st("PKL", fontName="Helvetica-Bold", fontSize=6.2, leading=7.4, textColor=GRIS_TEXTO, alignment=1)
     st_kpi_val  = _st("PKV", fontName="Helvetica-Bold", fontSize=10, leading=12, textColor=NAVY, alignment=1)
@@ -1025,6 +1040,8 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
         Paragraph("<b>TURNO</b>", st_th_l),
         Paragraph("<b>GRUPO</b>", st_th),
         Paragraph("<b>ESTADO</b>", st_th),
+        Paragraph("<b>MESES<br/>PAGADOS</b>", st_th),
+        Paragraph("<b>MESES<br/>FALTANTES</b>", st_th),
         Paragraph("<b>ESPERADO (Bs)</b>", st_th),
         Paragraph("<b>RECAUDADO (Bs)</b>", st_th),
         Paragraph("<b>PENDIENTE (Bs)</b>", st_th),
@@ -1054,7 +1071,7 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
             group_items = detalle_grupos.get(group_key, [])
             detalle_rows.append([
                 Paragraph(f"<b>{group_key}</b> — {len(group_items)} estudiante(s)", st_group),
-                "", "", "", "", "", "", "", "", "", "",
+                *([""] * 12),
             ])
             detalle_cmds.append(("SPAN", (0, row_i), (-1, row_i)))
             detalle_cmds.append(("BACKGROUND", (0, row_i), (-1, row_i), GRIS_TURNO))
@@ -1084,6 +1101,8 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
             Paragraph(str(e.get("turno_nombre") or "—"), st_td),
             Paragraph(str(e.get("grupo_codigo") or "—"), st_td_c),
             Paragraph(estado_txt, estado_style.get(estado_key, st_td_c)),
+            Paragraph(_meses_txt(e.get("meses_pagados"), "#16a34a"), st_meses),
+            Paragraph(_meses_txt(e.get("meses_pendientes"), "#dc2626"), st_meses),
             Paragraph(_fmt(t_plan), st_money),
             Paragraph(f"<font color='#16a34a'>{_fmt(t_pag)}</font>", st_money_g),
             Paragraph(f"<font color='#dc2626'><b>{_fmt(t_sal)}</b></font>", st_money_r),
@@ -1095,18 +1114,18 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
     # Fila de totales del detalle
     detalle_rows.append([
         Paragraph("<b>TOTALES GENERALES</b>", _st("PTotD", parent=st_td, fontName="Helvetica-Bold", textColor=BLANCO)),
-        "", "", "", "", "", "", "",
+        *([""] * 9),
         Paragraph(f"<b>{_fmt(total['plan'])}</b>", _st("PTotDM", parent=st_money, fontName="Helvetica-Bold", textColor=BLANCO)),
         Paragraph(f"<b>{_fmt(total['pagado'])}</b>", _st("PTotDMP", parent=st_money, fontName="Helvetica-Bold", textColor=colors.HexColor("#86efac"))),
         Paragraph(f"<b>{_fmt(total['saldo'])}</b>", _st("PTotDMS", parent=st_money, fontName="Helvetica-Bold", textColor=colors.HexColor("#fca5a5"))),
     ])
-    detalle_cmds.append(("SPAN", (0, row_i), (7, row_i)))
+    detalle_cmds.append(("SPAN", (0, row_i), (9, row_i)))
     detalle_cmds.append(("BACKGROUND", (0, row_i), (-1, row_i), NAVY))
     detalle_cmds.append(("LINEABOVE", (0, row_i), (-1, row_i), 1.2, NARANJA))
 
     tbl_detalle = Table(
         detalle_rows,
-        colWidths=[22, 125, 50, 88, 48, 42, 38, 95, 75, 75, 75],
+        colWidths=[18, 120, 42, 72, 36, 32, 30, 64, 72, 72, 58, 58, 58],
         repeatRows=1,
     )
     tbl_detalle.setStyle(TableStyle(detalle_cmds))
@@ -1120,8 +1139,10 @@ def generar_padron_estudiantes_pdf(datos: Dict[str, Any]) -> bytes:
         Paragraph(
             "<b>Nota Oficial:</b> El presente padrón consolida a todos los estudiantes con plan de pago del/los período(s) "
             "seleccionado(s), incluyendo concluidos, con deuda pendiente, abandonos y congelados. Los montos de "
-            "«Recaudado» corresponden a pagos registrados en caja y «Pendiente» al saldo vivo del plan. Los filtros "
-            "aplicados se indican en el encabezado del documento.",
+            "«Recaudado» corresponden a pagos registrados en caja y «Pendiente» al saldo vivo del plan. Las columnas "
+            "«Meses pagados» y «Meses faltantes» muestran las cuotas del cronograma según su fecha de vencimiento; "
+            "se considera pagada la cuota con saldo cero (incluye beca o descuento) y el asterisco (*) indica cuota "
+            "con pago parcial. Los filtros aplicados se indican en el encabezado del documento.",
             st_nota,
         ),
         Spacer(1, 12),

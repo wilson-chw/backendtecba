@@ -1367,7 +1367,13 @@ def _build_estudiante_kardex_dict(db: Session, user_id: int) -> dict:
         periodos_set.add(per)
         if nf["asignatura_id"]:
             asig_procesadas_ids.add(int(nf["asignatura_id"]))
-        est_nf = "Aprobado" if str(nf["estado"] or "").upper() == "APROBADO" else "Reprobado"
+        estado_nf = str(nf["estado"] or "").strip().upper()
+        if estado_nf == "APROBADO":
+            est_nf = "Aprobado"
+        elif estado_nf == "ABANDONO":
+            est_nf = "Baja"
+        else:
+            est_nf = "Reprobado"
         materias_lista.append({
             "inscripcion_id": None,
             "asignatura_id": aid,

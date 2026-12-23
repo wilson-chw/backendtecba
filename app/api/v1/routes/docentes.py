@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, verify_password
 from app.services.docentes_excel import (
     exportar_docentes_excel,
     generar_plantilla_docentes,
@@ -214,21 +214,29 @@ def crear_docente(
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Se requiere un correo válido para el acceso docente.")
 
+    # El usuario de acceso del docente es su correo institucional.
+    nombre_usuario = correo
     usuario_existente = db.execute(
-        text("SELECT id FROM sgetecba.usuarios WHERE nombre_usuario = :u AND eliminado_en IS NULL LIMIT 1"),
-        {"u": data.nombre_usuario},
+        text("""
+            SELECT id FROM sgetecba.usuarios
+            WHERE eliminado_en IS NULL
+              AND (UPPER(nombre_usuario) = UPPER(:u) OR LOWER(correo) = LOWER(:c))
+            LIMIT 1
+        """),
+        {"u": nombre_usuario, "c": correo},
     ).first()
     if usuario_existente:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"El usuario '{data.nombre_usuario}' ya existe.",
+            detail=f"El correo '{correo}' ya está registrado como usuario de acceso.",
         )
     try:
         return create_docente(
             db=db,
             data=data,
-            nombre_usuario=data.nombre_usuario,
-            password_hash=get_password_hash(data.password),
+            nombre_usuario=nombre_usuario,
+            # Contraseña inicial: el mismo usuario (correo institucional).
+            password_hash=get_password_hash(nombre_usuario),
         )
     except IntegrityError:
         db.rollback()
@@ -446,6 +454,55 @@ def asignaciones_de_docente(
     return list_asignaciones(db=db, docente_id=docente_id)
 
 
+@router.get("/{docente_id}/credenciales")
+def obtener_credenciales_docente(
+    docente_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(require_roles(ROLE_ADMIN)),
+) -> dict:
+    """Muestra el usuario y la contraseña visible del docente (solo si sigue siendo la inicial)."""
+    row = db.execute(
+        text("""
+            SELECT
+                d.id,
+                d.nombres,
+                d.apellidos,
+                COALESCE(d.correo::text, u.correo::text) AS correo,
+                u.id AS usuario_id,
+                u.nombre_usuario,
+                u.hash_contrasena
+            FROM sgetecba.docentes d
+            LEFT JOIN sgetecba.usuarios u ON u.id = d.usuario_id
+            WHERE d.id = :id AND d.eliminado_en IS NULL
+            LIMIT 1
+        """),
+        {"id": docente_id},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Docente no encontrado.")
+
+    correo = str(row.get("correo") or "").strip().lower()
+    usuario = str(row.get("nombre_usuario") or correo).strip()
+    password_hash = row.get("hash_contrasena")
+    password_visible: str | None = None
+    password_es_inicial = False
+    if password_hash:
+        for candidato in (correo, usuario):
+            if candidato and verify_password(candidato, password_hash):
+                password_es_inicial = True
+                password_visible = candidato
+                break
+
+    return {
+        "docente_id": int(row["id"]),
+        "nombre_completo": f"{row.get('nombres') or ''} {row.get('apellidos') or ''}".strip(),
+        "usuario": usuario,
+        "correo": correo or None,
+        "password_es_inicial": password_es_inicial,
+        "password_visible": password_visible,
+    }
+
+
 @router.post("/{docente_id}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
 def resetear_password(
     docente_id: int,
@@ -453,13 +510,28 @@ def resetear_password(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(ROLE_ADMIN)),
 ) -> None:
-    docente = get_docente_by_id(db=db, docente_id=docente_id)
+    nueva = (nueva_password or "").strip()
+    if len(nueva) < 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La nueva contraseña debe tener al menos 4 caracteres.",
+        )
+    docente = db.execute(
+        text("SELECT usuario_id FROM sgetecba.docentes WHERE id = :id AND eliminado_en IS NULL LIMIT 1"),
+        {"id": docente_id},
+    ).mappings().first()
     if not docente:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Docente no encontrado.")
-    raise HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail="El acceso docente usa la C.I. registrada como contraseña. Actualice la C.I. desde la ficha del docente.",
+    if not docente["usuario_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="El docente no tiene una cuenta de usuario vinculada.",
+        )
+    db.execute(
+        text("UPDATE sgetecba.usuarios SET hash_contrasena = :hash, actualizado_en = now() WHERE id = :uid"),
+        {"hash": get_password_hash(nueva), "uid": docente["usuario_id"]},
     )
+    db.commit()
 
 
 @router.post("/{docente_id}/cambiar-usuario", status_code=status.HTTP_204_NO_CONTENT)
@@ -471,18 +543,24 @@ def cambiar_usuario(
 ) -> None:
     if not nuevo_usuario.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El usuario no puede estar vacío.")
-    existente = db.execute(
-        text("SELECT id FROM sgetecba.usuarios WHERE nombre_usuario = :u AND eliminado_en IS NULL LIMIT 1"),
-        {"u": nuevo_usuario.strip()},
-    ).first()
-    if existente:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"El usuario '{nuevo_usuario}' ya existe.")
     docente = db.execute(
         text("SELECT usuario_id FROM sgetecba.docentes WHERE id = :id AND eliminado_en IS NULL LIMIT 1"),
         {"id": docente_id},
     ).mappings().first()
     if not docente or not docente["usuario_id"]:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Docente o usuario no encontrado.")
+    existente = db.execute(
+        text("""
+            SELECT id FROM sgetecba.usuarios
+            WHERE UPPER(nombre_usuario) = UPPER(:u)
+              AND id <> :uid
+              AND eliminado_en IS NULL
+            LIMIT 1
+        """),
+        {"u": nuevo_usuario.strip(), "uid": docente["usuario_id"]},
+    ).first()
+    if existente:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"El usuario '{nuevo_usuario}' ya existe.")
     db.execute(
         text("UPDATE sgetecba.usuarios SET nombre_usuario = :u, actualizado_en = now() WHERE id = :uid"),
         {"u": nuevo_usuario.strip(), "uid": docente["usuario_id"]},

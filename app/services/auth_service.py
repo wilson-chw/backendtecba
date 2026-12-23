@@ -111,7 +111,7 @@ def _authenticate_docente_by_email(db: Session, email: str, password: str) -> To
             SELECT u.id AS auth_id,
                    u.nombre_usuario AS auth_username,
                    u.nombre_completo AS auth_full_name,
-                   d.cedula_identidad AS docente_ci,
+                   u.hash_contrasena AS auth_password_hash,
                    r.id AS auth_role_id,
                    r.nombre AS auth_role_name,
                    r.codigo AS auth_role_code
@@ -126,10 +126,11 @@ def _authenticate_docente_by_email(db: Session, email: str, password: str) -> To
               AND (
                   LOWER(TRIM(COALESCE(d.correo, ''))) = LOWER(:email)
                   OR LOWER(TRIM(COALESCE(u.correo, ''))) = LOWER(:email)
+                  OR LOWER(TRIM(COALESCE(u.nombre_usuario, ''))) = LOWER(:email)
               )
             LIMIT 2
         """),
-        {"email": email},
+        {"email": email.strip()},
     ).mappings().all()
 
     if not rows:
@@ -139,8 +140,13 @@ def _authenticate_docente_by_email(db: Session, email: str, password: str) -> To
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
 
     row = rows[0]
-    docente_ci = str(row.get("docente_ci") or "").strip()
-    if not docente_ci or not password.strip() or password.strip() != docente_ci:
+    password_hash = row.get("auth_password_hash")
+    password_valida = bool(password_hash) and (
+        verify_password(password, password_hash)
+        or verify_password(password.strip(), password_hash)
+        or verify_password(password.strip().lower(), password_hash)
+    )
+    if not password_valida:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas.")
 
     role_code = str(row.get("auth_role_code") or "DOCENTE").upper()
