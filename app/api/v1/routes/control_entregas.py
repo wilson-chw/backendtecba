@@ -2,6 +2,7 @@ import io
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
+from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
@@ -314,7 +315,7 @@ def reporte_cumplimiento_pdf(
     pw = landscape(A4)[0] - 2.4 * cm
     NEGRO = colors.HexColor("#111827")
 
-    logo_path = Path(__file__).resolve().parents[4] / "fronttecba" / "src" / "img" / "LogoTecbaPdf.png"
+    logo_path = Path(__file__).resolve().parents[5] / "fronttecba" / "src" / "img" / "LogoTecbaPdf.png"
     logo_flowable: object = ""
     if logo_path.exists():
         logo_flowable = Image(str(logo_path), width=3.2 * cm, height=1.1 * cm, kind="proportional")
@@ -347,33 +348,105 @@ def reporte_cumplimiento_pdf(
 
     elementos = [cab, Spacer(1, 0.3 * cm)]
 
-    filas = [["#", "Docente", "Carrera", "Asignatura", "Período", "Fecha Entrega", "Estado"]]
     etiqueta_estado = {"A_TIEMPO": "A Tiempo", "RETRASADO": "Retrasado", "NO_SUBIO": "No Subió"}
+    conteos = {
+        "A_TIEMPO": sum(1 for it in items if it["estado_entrega"] == "A_TIEMPO"),
+        "RETRASADO": sum(1 for it in items if it["estado_entrega"] == "RETRASADO"),
+        "NO_SUBIO": sum(1 for it in items if it["estado_entrega"] == "NO_SUBIO"),
+    }
+    tarjetas = Table(
+        [[
+            Paragraph(f"<b>A TIEMPO</b><br/><font size='16'>{conteos['A_TIEMPO']}</font>", ParagraphStyle("kpi_tiempo", fontName="Helvetica", fontSize=8, leading=13, textColor=colors.HexColor("#047857"))),
+            Paragraph(f"<b>RETRASADOS</b><br/><font size='16'>{conteos['RETRASADO']}</font>", ParagraphStyle("kpi_retraso", fontName="Helvetica", fontSize=8, leading=13, textColor=colors.HexColor("#b45309"))),
+            Paragraph(f"<b>NO SUBIERON</b><br/><font size='16'>{conteos['NO_SUBIO']}</font>", ParagraphStyle("kpi_no_subio", fontName="Helvetica", fontSize=8, leading=13, textColor=colors.HexColor("#be123c"))),
+        ]],
+        colWidths=[pw / 3] * 3,
+    )
+    tarjetas.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#ecfdf5")),
+        ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#fffbeb")),
+        ("BACKGROUND", (2, 0), (2, 0), colors.HexColor("#fff1f2")),
+        ("BOX", (0, 0), (0, 0), 0.6, colors.HexColor("#a7f3d0")),
+        ("BOX", (1, 0), (1, 0), 0.6, colors.HexColor("#fde68a")),
+        ("BOX", (2, 0), (2, 0), 0.6, colors.HexColor("#fecdd3")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    elementos.extend([tarjetas, Spacer(1, 0.25 * cm)])
+
+    body_style = ParagraphStyle(
+        "cumplimiento_body", fontName="Helvetica", fontSize=7.5,
+        leading=9, textColor=NEGRO, wordWrap="CJK",
+    )
+
+    def formatear_fecha_hora(fecha_valor, hora_valor) -> str:
+        if isinstance(fecha_valor, datetime):
+            fecha_txt = fecha_valor.strftime("%d/%m/%Y")
+            hora_txt = fecha_valor.strftime("%H:%M")
+        elif isinstance(fecha_valor, date):
+            fecha_txt = fecha_valor.strftime("%d/%m/%Y")
+            hora_txt = str(hora_valor or "—")[:5]
+        elif fecha_valor:
+            try:
+                fecha_txt = date.fromisoformat(str(fecha_valor)[:10]).strftime("%d/%m/%Y")
+            except ValueError:
+                fecha_txt = str(fecha_valor)
+            hora_txt = str(hora_valor or "—")[:5]
+        else:
+            return "—"
+        return f"{fecha_txt} {hora_txt}"
+
+    plazo_info = plazo or (items[0] if items else {})
+    fecha_inicio_plazo = formatear_fecha_hora(
+        plazo_info.get("fecha_inicio", plazo_info.get("fecha_inicio_plazo")),
+        plazo_info.get("hora_inicio", plazo_info.get("hora_inicio_plazo")),
+    )
+    fecha_fin_plazo = formatear_fecha_hora(
+        plazo_info.get("fecha_fin", plazo_info.get("fecha_fin_plazo")),
+        plazo_info.get("hora_fin", plazo_info.get("hora_fin_plazo")),
+    )
+    rango_plazo = f"{fecha_inicio_plazo} — {fecha_fin_plazo}"
+    elementos.append(Spacer(1, 0.2 * cm))
+
+    status_styles = {
+        "A_TIEMPO": ParagraphStyle("estado_tiempo", parent=body_style, textColor=colors.HexColor("#047857"), alignment=1),
+        "RETRASADO": ParagraphStyle("estado_retrasado", parent=body_style, textColor=colors.HexColor("#b45309"), alignment=1),
+        "NO_SUBIO": ParagraphStyle("estado_no_subio", parent=body_style, textColor=colors.HexColor("#be123c"), alignment=1),
+    }
+    filas = [["#", "Docente", "Carrera", "Asignatura", "Período", "Fecha entrega", "Plazo (Inicio - Fin)", "Estado"]]
     for idx, it in enumerate(items, 1):
         filas.append([
             str(idx),
-            str(it["docente_nombre"]),
-            str(it["carrera_nombre"]),
-            str(it["asignatura_nombre"]),
-            str(it["periodo_nombre"]),
-            str(it["fecha_entrega"] or "—"),
-            etiqueta_estado.get(it["estado_entrega"], it["estado_entrega"]),
+            Paragraph(escape(str(it["docente_nombre"] or "—")), body_style),
+            Paragraph(escape(str(it["carrera_nombre"] or "—")), body_style),
+            Paragraph(escape(str(it["asignatura_nombre"] or "—")), body_style),
+            Paragraph(escape(str(it["periodo_nombre"] or "—")), body_style),
+            Paragraph(escape(formatear_fecha_hora(it.get("fecha_entrega"), it.get("hora_entrega"))), body_style),
+            Paragraph(escape(rango_plazo), body_style),
+            Paragraph(escape(etiqueta_estado.get(it["estado_entrega"], it["estado_entrega"])), status_styles.get(it["estado_entrega"], body_style)),
         ])
     if not items:
-        filas.append(["—", "Sin registros para los filtros seleccionados.", "", "", "", "", ""])
+        filas.append(["—", Paragraph("Sin registros para los filtros seleccionados.", body_style), "", "", "", "", "", ""])
 
-    col_w = [0.9 * cm, 6.2 * cm, 5.2 * cm, 6.0 * cm, 3.5 * cm, 2.8 * cm, 2.7 * cm]
+    col_w = [0.9 * cm, 4.0 * cm, 3.7 * cm, 6.4 * cm, 3.4 * cm, 3.0 * cm, 3.8 * cm, 2.1 * cm]
     tabla = Table(filas, colWidths=col_w, repeatRows=1)
     tabla.setStyle(TableStyle([
         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("FONTSIZE", (0, 0), (-1, 0), 8),
+        ("FONTSIZE", (0, 1), (0, -1), 7.5),
+        ("ALIGN", (0, 1), (0, -1), "CENTER"),
         ("BACKGROUND", (0, 0), (-1, 0), NEGRO),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
         ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
     ]))
     elementos.append(tabla)
     doc.build(elementos)
