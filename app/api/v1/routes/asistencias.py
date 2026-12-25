@@ -27,14 +27,7 @@ from app.schemas.common import (
     PageMeta,
     PaginatedResponse,
 )
-from app.services.asistencias_pdf import generar_pdf_asistencias
 from app.services.asistencias_filtros import build_asistencia_filtros
-from app.services.planilla_libro import (
-    generar_planilla_libro,
-    generar_historial_libro,
-    generar_historial_libro_excel,
-    generar_historiales_libro_excel,
-)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -82,6 +75,7 @@ def informe_pdf_asistencias(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*_ROLES_LECTURA)),
 ) -> Response:
+    from app.services.asistencias_pdf import generar_pdf_asistencias
     pdf_bytes = generar_pdf_asistencias(
         db=db,
         fecha_desde=fecha_desde,
@@ -111,6 +105,7 @@ def planilla_libro_pdf(
     PDF tipo libro de asistencia imprimible — todas las sesiones de la oferta
     con celdas vacías para llenar a mano. Se imprime al inicio del período.
     """
+    from app.services.planilla_libro import generar_planilla_libro
     pdf_bytes = generar_planilla_libro(db=db, oferta_asignatura_id=oferta_asignatura_id)
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="Oferta no encontrada o sin sesiones.")
@@ -131,6 +126,7 @@ def historial_libro_pdf(
     PDF tipo libro de asistencia con datos reales — solo sesiones cerradas.
     Muestra A/F/L/T con colores por celda.
     """
+    from app.services.planilla_libro import generar_historial_libro
     pdf_bytes = generar_historial_libro(db=db, oferta_asignatura_id=oferta_asignatura_id)
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="Oferta no encontrada o sin sesiones cerradas.")
@@ -149,6 +145,7 @@ def historial_libro_excel(
     _: dict = Depends(require_roles(*_ROLES_LECTURA)),
 ) -> Response:
     """Excel del historial detallado, con una columna por fecha de clase."""
+    from app.services.planilla_libro import generar_historial_libro_excel, generar_historiales_libro_excel
     ids = oferta_asignatura_ids or ([oferta_asignatura_id] if oferta_asignatura_id is not None else [])
     try:
         excel_bytes = (

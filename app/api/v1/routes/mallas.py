@@ -47,32 +47,36 @@ def listar_mallas(
     _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
 ):
     """Retorna todas las mallas curriculares registradas con estadísticas precisas por malla."""
-    mallas_rows = db.execute(
-        text("SELECT id, codigo, nombre, resolucion, gestion_inicio, gestion_fin, descripcion, activo FROM sgetecba.mallas_curriculares ORDER BY id ASC")
+    rows = db.execute(
+        text("""
+            SELECT
+                m.id, m.codigo, m.nombre, m.resolucion, m.gestion_inicio,
+                m.gestion_fin, m.descripcion, m.activo,
+                (SELECT COUNT(*) FROM sgetecba.facultades WHERE eliminado_en IS NULL) AS total_facultades,
+                (SELECT COUNT(*) FROM sgetecba.carreras WHERE eliminado_en IS NULL) AS total_carreras_global,
+                COALESCE(p.total_asignaturas, 0) AS total_asignaturas,
+                COALESCE(p.total_carreras, 0) AS total_carreras_pensum
+            FROM sgetecba.mallas_curriculares m
+            LEFT JOIN (
+                SELECT malla_id,
+                       COUNT(*) AS total_asignaturas,
+                       COUNT(DISTINCT carrera_id) AS total_carreras
+                FROM sgetecba.pensum
+                WHERE eliminado_en IS NULL
+                GROUP BY malla_id
+            ) p ON p.malla_id = m.id
+            ORDER BY m.id ASC
+        """)
     ).mappings().all()
 
-    total_fac = db.execute(text("SELECT COUNT(*) FROM sgetecba.facultades WHERE eliminado_en IS NULL")).scalar() or 0
-    total_car = db.execute(text("SELECT COUNT(*) FROM sgetecba.carreras WHERE eliminado_en IS NULL")).scalar() or 0
-
     results = []
-    for row in mallas_rows:
+    for row in rows:
         d = dict(row)
-        m_id = d["id"]
-
-        # Conteo de asignaturas y carreras que tienen pensum en esta malla específica
-        asig_count = db.execute(
-            text("SELECT COUNT(*) FROM sgetecba.pensum WHERE malla_id = :mid AND eliminado_en IS NULL"),
-            {"mid": m_id},
-        ).scalar() or 0
-
-        car_con_pensum = db.execute(
-            text("SELECT COUNT(DISTINCT carrera_id) FROM sgetecba.pensum WHERE malla_id = :mid AND eliminado_en IS NULL"),
-            {"mid": m_id},
-        ).scalar() or 0
-
-        d["total_facultades"] = total_fac
-        d["total_carreras"] = car_con_pensum if car_con_pensum > 0 else total_car
-        d["total_asignaturas"] = asig_count
+        total_car_global = int(d.pop("total_carreras_global") or 0)
+        car_con_pensum = int(d.pop("total_carreras_pensum") or 0)
+        d["total_facultades"] = int(d.get("total_facultades") or 0)
+        d["total_carreras"] = car_con_pensum if car_con_pensum > 0 else total_car_global
+        d["total_asignaturas"] = int(d.get("total_asignaturas") or 0)
         results.append(MallaRead.model_validate(d))
     return results
 

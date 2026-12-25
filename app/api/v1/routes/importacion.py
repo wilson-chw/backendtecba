@@ -9,7 +9,6 @@ from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import IMPORT_WRITE_ROLES
 from app.realtime.service import IMPORT_ROLE_CODES, emit_entity_event
-from app.services.importacion_service import importar_excel
 
 router = APIRouter()
 
@@ -36,6 +35,7 @@ async def importar_datos_excel(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_roles(*IMPORT_WRITE_ROLES)),
 ) -> ImportacionResponse:
+    from app.services.importacion_service import importar_excel
     filename = file.filename or ""
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:

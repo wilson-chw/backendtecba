@@ -36,12 +36,6 @@ from app.crud.estudiantes_crud import (
     update_estudiante,
 )
 from app.realtime.service import ACADEMIC_ROLE_CODES, emit_entity_event
-from app.services.estudiantes_excel import (
-    exportar_estudiantes_excel,
-    generar_plantilla_estudiantes,
-    importar_estudiantes_excel,
-    importar_estudiantes_excel_stream,
-)
 from app.services.estudiantes_identificadores import generar_identificadores
 from app.services.licencias_service import (
     estado_licencia,
@@ -433,6 +427,7 @@ def descargar_formato_estudiantes(
     _: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
 ) -> Response:
     """Plantilla Excel con todas las columnas y catálogos para cargar estudiantes."""
+    from app.services.estudiantes_excel import generar_plantilla_estudiantes
     contenido = generar_plantilla_estudiantes(db)
     return Response(
         content=contenido,
@@ -455,6 +450,7 @@ def exportar_estudiantes(
     current_user: dict = Depends(require_roles(*STUDENT_READ_ROLES)),
 ) -> Response:
     """Exporta los estudiantes registrados aplicando los filtros de la vista."""
+    from app.services.estudiantes_excel import exportar_estudiantes_excel
     filtro_registrador = registrado_por_id
     if current_user.get("role_code") == ROLE_MKT:
         filtro_registrador = current_user["user_id"]
@@ -485,6 +481,7 @@ async def importar_estudiantes(
     current_user: dict = Depends(require_roles(*INSCRIPTION_ROLES)),
 ) -> dict:
     """Importa estudiantes desde el formato Excel completado."""
+    from app.services.estudiantes_excel import importar_estudiantes_excel
     nombre = file.filename or ""
     if not nombre.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(
@@ -550,6 +547,7 @@ async def importar_estudiantes_progreso(
     user_id = current_user["user_id"]
 
     def generador_progreso():
+        from app.services.estudiantes_excel import importar_estudiantes_excel_stream
         db = SessionLocal()
         try:
             ultimo_resultado = None

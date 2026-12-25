@@ -35,7 +35,6 @@ from app.schemas.sesiones import (
     SesionRead,
     SesionUpdate,
 )
-from app.services.planilla_pdf import generar_planilla_sesion
 
 router = APIRouter()
 
@@ -283,6 +282,7 @@ def planilla_pdf(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*SESSION_ROLES)),
 ) -> Response:
+    from app.services.planilla_pdf import generar_planilla_sesion
     sesion = get_sesion_by_id(db=db, sesion_id=sesion_id)
     if not sesion:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sesión no encontrada.")

@@ -12,16 +12,12 @@ from app.core.database import SessionLocal, get_db
 from app.core.deps import require_roles
 from app.core.roles import ROLE_ADMIN, ROLE_ADMIN_CAJERA, ROLE_CAJAS
 from app.crud.estudiantes_crud import _resolve_fotos
-from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
-from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
 from app.services.licencias_service import (
     estado_licencia,
     fecha_retorno_licencia,
     licencia_dict,
     sincronizar_licencias,
 )
-from app.services.padron_deudores_pdf import generar_padron_deudores_pdf, generar_padron_estudiantes_pdf
-from app.services.reporte_cobros_cajera_pdf import generar_reporte_cobros_cajera_pdf
 
 router = APIRouter()
 
@@ -5007,6 +5003,7 @@ def descargar_acta_arqueo_pdf(
     current_user: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ):
     """Genera y descarga el PDF oficial de Acta de Cierre y Arqueo de Caja."""
+    from app.services.acta_arqueo_caja_pdf import generar_acta_arqueo_caja_pdf
     turno = db.execute(
         text("""
             SELECT
@@ -6713,6 +6710,7 @@ def exportar_padron_estudiantes_consolidado_pdf(
 ) -> Response:
     """Padrón consolidado de todos los estudiantes (todos los estados) de uno o varios períodos,
     con filtros por carrera, año/semestre, turno y grupo, y totales por sección."""
+    from app.services.padron_deudores_pdf import generar_padron_estudiantes_pdf
     sincronizar_licencias(db, commit=True)
     ids = [int(x.strip()) for x in periodo_ids.split(",") if x.strip().isdigit()]
     if not ids:
@@ -6792,6 +6790,7 @@ def exportar_informe_ejecutivo_cierre_pdf(
     _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
 ) -> Response:
     """PDF Nº 1 — Informe Ejecutivo de Cierre con gráficos por carrera."""
+    from app.services.informe_ejecutivo_cierre_pdf import generar_informe_ejecutivo_cierre_pdf
     sincronizar_licencias(db, commit=True)
     datos = _calcular_resumen_gestion_periodo(db, periodo_id)
     rg = datos["resumen_general"]
@@ -6854,6 +6853,7 @@ def exportar_padron_deudores_pdf(
     _: dict = Depends(require_roles(*CIERRE_GESTION_ROLES)),
 ) -> Response:
     """PDF Nº 2 — Padrón de deudores agrupado por carrera / turno / grupo."""
+    from app.services.padron_deudores_pdf import generar_padron_deudores_pdf
     sincronizar_licencias(db, commit=True)
     datos = _calcular_resumen_gestion_periodo(db, periodo_id)
     rg = datos["resumen_general"]
@@ -7087,6 +7087,7 @@ def exportar_mis_reportes_cajera_pdf(
     current_user: dict = Depends(require_roles(*_CAJERA_PANEL_ROLES)),
 ) -> Response:
     """Genera y descarga el reporte de cobros de caja en PDF."""
+    from app.services.reporte_cobros_cajera_pdf import generar_reporte_cobros_cajera_pdf
     from datetime import timedelta
     uid = current_user["user_id"]
     hoy = date.today()

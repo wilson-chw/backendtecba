@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.deps import require_roles
@@ -85,7 +85,7 @@ def listar_periodos_clase(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
 ) -> list[PeriodoClaseRead]:
-    q = db.query(PeriodoClase)
+    q = db.query(PeriodoClase).options(joinedload(PeriodoClase.turno))
     if solo_activos:
         q = q.filter(PeriodoClase.activo == True)
     if turno_id is not None:
@@ -100,7 +100,12 @@ def periodos_por_turno(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CATALOG_READ_ROLES)),
 ) -> dict:
-    periodos = db.query(PeriodoClase).order_by(PeriodoClase.turno_id, PeriodoClase.hora_inicio).all()
+    periodos = (
+        db.query(PeriodoClase)
+        .options(joinedload(PeriodoClase.turno))
+        .order_by(PeriodoClase.turno_id, PeriodoClase.hora_inicio)
+        .all()
+    )
     grupos: dict[str, list] = {}
     for p in periodos:
         turno_nombre = p.turno.codigo if p.turno else str(p.turno_id)

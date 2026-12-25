@@ -11,11 +11,6 @@ from app.core.database import get_db
 from app.core.deps import require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO
 from app.core.security import get_password_hash, verify_password
-from app.services.docentes_excel import (
-    exportar_docentes_excel,
-    generar_plantilla_docentes,
-    importar_docentes_excel,
-)
 from app.crud.docentes_crud import (
     create_asignacion,
     create_docente,
@@ -251,6 +246,7 @@ def descargar_formato_docentes(
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ) -> Response:
     """Plantilla Excel con los campos de la ficha docente."""
+    from app.services.docentes_excel import generar_plantilla_docentes
     contenido = generar_plantilla_docentes()
     return Response(
         content=contenido,
@@ -267,6 +263,7 @@ def exportar_docentes(
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ) -> Response:
     """Exporta las fichas docentes registradas."""
+    from app.services.docentes_excel import exportar_docentes_excel
     contenido = exportar_docentes_excel(db)
     fecha = date.today().strftime("%Y%m%d")
     return Response(
@@ -285,6 +282,7 @@ async def importar_docentes(
     _: dict = Depends(require_roles(ROLE_ADMIN)),
 ) -> dict:
     """Importa fichas docentes desde el formato Excel completado."""
+    from app.services.docentes_excel import importar_docentes_excel
     nombre = file.filename or ""
     if not nombre.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(
