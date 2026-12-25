@@ -44,6 +44,8 @@ class CarreraInscriptaRead(BaseModel):
     carrera_id: int
     carrera_nombre: str
     carrera_codigo: str
+    modalidad_academica_codigo: Optional[str] = None
+    modalidad_academica_nombre: Optional[str] = None
     matriculacion_id: Optional[int] = None
     total_materias: int
     materias: List[MateriaInscriptaRead]
@@ -122,6 +124,7 @@ class PlanPagoCreate(BaseModel):
     matriculacion_id: Optional[int] = None
     periodo_academico_id: Optional[int] = None
     carrera_id: Optional[int] = None
+    tipo_plan_pago: Optional[str] = None
     total_plan: float = Field(ge=0)
     total_inicial: float = Field(default=0, ge=0)
     total_colegiatura: float = Field(default=0, ge=0)
@@ -261,6 +264,49 @@ def _require_turno_si_es_cajero(db: Session, current_user: dict) -> None:
                     "registrar pagos u operaciones. Presiona «Iniciar Jornada / Abrir Caja» para continuar."
                 ),
             )
+
+
+_PLAN_PAGO_SCHEMA_READY = False
+
+_TIPO_PLAN_PAGO_LABELS = {
+    "ANUAL": "Plan Anual",
+    "SEMESTRAL": "Plan Semestral",
+    "MODULAR": "Plan Modular",
+}
+
+
+def _normalizar_tipo_plan_pago(valor: Optional[str]) -> Optional[str]:
+    texto = str(valor or "").strip().upper()
+    if not texto:
+        return None
+    if "MODULAR" in texto or "MODULO" in texto or "MÓDULO" in texto:
+        return "MODULAR"
+    if "SEMESTRAL" in texto:
+        return "SEMESTRAL"
+    if "ANUAL" in texto:
+        return "ANUAL"
+    return None
+
+
+def _label_tipo_plan_pago(valor: Optional[str]) -> str:
+    codigo = _normalizar_tipo_plan_pago(valor)
+    if codigo:
+        return _TIPO_PLAN_PAGO_LABELS[codigo]
+    return "Regular"
+
+
+def _ensure_planes_pago_schema(db: Session) -> None:
+    """Garantiza que planes_pago_estudiante tenga la columna tipo_plan_pago."""
+    global _PLAN_PAGO_SCHEMA_READY
+    if _PLAN_PAGO_SCHEMA_READY:
+        return
+    db.execute(
+        text(
+            "ALTER TABLE sgetecba.planes_pago_estudiante "
+            "ADD COLUMN IF NOT EXISTS tipo_plan_pago VARCHAR(30)"
+        )
+    )
+    _PLAN_PAGO_SCHEMA_READY = True
 
 
 def _ensure_deudas_historicas_schema(db: Session) -> None:
@@ -889,6 +935,8 @@ def get_estudiantes_inscriptos(
             COALESCE(c.id, 0) AS carrera_id,
             COALESCE(c.nombre, 'Carrera General') AS carrera_nombre,
             COALESCE(c.codigo, 'GEN') AS carrera_codigo,
+            ma_c.codigo AS carrera_modalidad_codigo,
+            ma_c.nombre AS carrera_modalidad_nombre,
             i.id AS inscripcion_id,
             i.matriculacion_id,
             oa.id AS oferta_asignatura_id,
@@ -919,6 +967,7 @@ def get_estudiantes_inscriptos(
         ) mat_actual ON TRUE
         JOIN sgetecba.asignaturas asig ON asig.id = oa.asignatura_id
         LEFT JOIN sgetecba.carreras c ON c.id = oa.carrera_id
+        LEFT JOIN sgetecba.modalidades_academicas ma_c ON ma_c.id = c.modalidad_academica_id
         LEFT JOIN sgetecba.carreras ca ON ca.id = e.carrera_id
         LEFT JOIN sgetecba.niveles_academicos na ON na.id = oa.nivel_academico_id
         LEFT JOIN sgetecba.turnos t ON t.id = oa.turno_id
@@ -977,6 +1026,8 @@ def get_estudiantes_inscriptos(
                 "carrera_id": cid,
                 "carrera_nombre": r["carrera_nombre"],
                 "carrera_codigo": r["carrera_codigo"],
+                "modalidad_academica_codigo": r["carrera_modalidad_codigo"],
+                "modalidad_academica_nombre": r["carrera_modalidad_nombre"],
                 "matriculacion_id": r["matriculacion_id"],
                 "materias": [],
             }
@@ -1009,6 +1060,8 @@ def get_estudiantes_inscriptos(
                     carrera_id=c["carrera_id"],
                     carrera_nombre=c["carrera_nombre"],
                     carrera_codigo=c["carrera_codigo"],
+                    modalidad_academica_codigo=c.get("modalidad_academica_codigo"),
+                    modalidad_academica_nombre=c.get("modalidad_academica_nombre"),
                     matriculacion_id=c.get("matriculacion_id"),
                     total_materias=count,
                     materias=c["materias"],
@@ -1331,11 +1384,12 @@ def listar_pagos_estudiante(
 
 
 def _plan_detail(db: Session, plan_id: int) -> dict | None:
+    _ensure_planes_pago_schema(db)
     header = db.execute(
         text("""
             SELECT
                 p.id, p.estudiante_id, p.matriculacion_id, p.periodo_academico_id,
-                p.carrera_id, p.total_plan, p.total_inicial, p.total_colegiatura,
+                p.carrera_id, p.tipo_plan_pago, p.total_plan, p.total_inicial, p.total_colegiatura,
                 p.anticipo_aplicado, p.total_pagado, p.total_beca, p.total_descuento, p.saldo, p.estado,
                 p.observacion, p.fecha_generacion,
                 e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
@@ -1343,11 +1397,14 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
                 e.activo AS estudiante_activo,
                 COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
                 COALESCE(ee.nombre, 'Activo') AS estado_estudiante_nombre,
-                c.nombre AS carrera_nombre, pa.nombre AS periodo_nombre
+                c.nombre AS carrera_nombre,
+                ma_c.codigo AS carrera_modalidad_codigo,
+                pa.nombre AS periodo_nombre
             FROM sgetecba.planes_pago_estudiante p
             JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
             LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
             LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+            LEFT JOIN sgetecba.modalidades_academicas ma_c ON ma_c.id = c.modalidad_academica_id
             LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
             WHERE p.id = :id AND p.eliminado_en IS NULL
         """),
@@ -1366,6 +1423,10 @@ def _plan_detail(db: Session, plan_id: int) -> dict | None:
         {"id": plan_id},
     ).mappings().all()
     data = dict(header)
+    data["tipo_plan_pago"] = (
+        _normalizar_tipo_plan_pago(data.get("tipo_plan_pago"))
+        or _normalizar_tipo_plan_pago(data.get("carrera_modalidad_codigo"))
+    )
     for key in ("total_plan", "total_inicial", "total_colegiatura", "anticipo_aplicado", "total_pagado", "total_beca", "total_descuento", "saldo"):
         data[key] = float(data[key] or 0)
     data["foto_perfil_url"] = _resolve_fotos(int(data["estudiante_id"]))[0]
@@ -2065,7 +2126,20 @@ def guardar_plan_pago(
         if mat_periodo is not None:
             periodo_id_final = int(mat_periodo)
 
+    _ensure_planes_pago_schema(db)
     _ensure_deudas_historicas_schema(db)
+    tipo_plan_pago_final = _normalizar_tipo_plan_pago(payload.tipo_plan_pago)
+    if not tipo_plan_pago_final and payload.carrera_id is not None:
+        mod_carrera = db.execute(
+            text("""
+                SELECT ma.codigo
+                FROM sgetecba.carreras c
+                LEFT JOIN sgetecba.modalidades_academicas ma ON ma.id = c.modalidad_academica_id
+                WHERE c.id = :cid
+            """),
+            {"cid": payload.carrera_id},
+        ).scalar()
+        tipo_plan_pago_final = _normalizar_tipo_plan_pago(mod_carrera)
     deudas_hist_validar: dict[int, float] = {}
     for item in payload.items:
         tipo_chk = item.tipo.strip().upper()
@@ -2117,11 +2191,11 @@ def guardar_plan_pago(
     plan_id = db.execute(
         text("""
             INSERT INTO sgetecba.planes_pago_estudiante
-                (estudiante_id, matriculacion_id, periodo_academico_id, carrera_id,
+                (estudiante_id, matriculacion_id, periodo_academico_id, carrera_id, tipo_plan_pago,
                  total_plan, total_inicial, total_colegiatura, anticipo_aplicado,
                  total_pagado, total_beca, saldo, estado, observacion, generado_por_id)
             VALUES
-                (:estudiante_id, :matriculacion_id, :periodo_id, :carrera_id,
+                (:estudiante_id, :matriculacion_id, :periodo_id, :carrera_id, :tipo_plan_pago,
                  :total_plan, :total_inicial, :total_colegiatura, :anticipo,
                  0, :total_beca, :saldo, :estado, :observacion, :generado_por)
             RETURNING id
@@ -2131,6 +2205,7 @@ def guardar_plan_pago(
             "matriculacion_id": payload.matriculacion_id,
             "periodo_id": periodo_id_final,
             "carrera_id": payload.carrera_id,
+            "tipo_plan_pago": tipo_plan_pago_final,
             "total_plan": payload.total_plan,
             "total_inicial": payload.total_inicial,
             "total_colegiatura": payload.total_colegiatura,
@@ -2247,6 +2322,7 @@ def listar_planes_pago(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*CAJERA_ALLOWED_ROLES)),
 ) -> list[dict]:
+    _ensure_planes_pago_schema(db)
     where = ["p.eliminado_en IS NULL"]
     params: dict[str, Any] = {}
     if search and search.strip():
@@ -2260,23 +2336,26 @@ def listar_planes_pago(
     rows = db.execute(
         text(f"""
             SELECT
-                p.id, p.estudiante_id, p.matriculacion_id, p.total_plan,
+                p.id, p.estudiante_id, p.matriculacion_id, p.tipo_plan_pago, p.total_plan,
                 p.total_pagado, p.total_beca, p.total_descuento, p.saldo, p.estado, p.fecha_generacion,
                 e.nombre_completo, e.cedula_identidad, e.codigo_estudiante,
                 e.activo AS estudiante_activo,
                 COALESCE(ee.codigo, 'ACTIVO') AS estado_estudiante_codigo,
                 COALESCE(ee.nombre, 'Activo') AS estado_estudiante_nombre,
-                c.nombre AS carrera_nombre, pa.nombre AS periodo_nombre,
+                c.nombre AS carrera_nombre,
+                ma_c.codigo AS carrera_modalidad_codigo,
+                pa.nombre AS periodo_nombre,
                 COUNT(i.id) AS total_items,
                 COUNT(i.id) FILTER (WHERE i.estado = 'PENDIENTE' OR i.estado = 'PARCIAL') AS items_pendientes
             FROM sgetecba.planes_pago_estudiante p
             JOIN sgetecba.estudiantes e ON e.id = p.estudiante_id
             LEFT JOIN sgetecba.estados_estudiante ee ON ee.id = e.estado_estudiante_id
             LEFT JOIN sgetecba.carreras c ON c.id = p.carrera_id
+            LEFT JOIN sgetecba.modalidades_academicas ma_c ON ma_c.id = c.modalidad_academica_id
             LEFT JOIN sgetecba.periodos_academicos pa ON pa.id = p.periodo_academico_id
             LEFT JOIN sgetecba.plan_pago_items i ON i.plan_id = p.id
             WHERE {' AND '.join(where)}
-            GROUP BY p.id, e.id, ee.codigo, ee.nombre, c.nombre, pa.nombre
+            GROUP BY p.id, e.id, ee.codigo, ee.nombre, c.nombre, ma_c.codigo, pa.nombre
             ORDER BY p.fecha_generacion DESC, p.id DESC
         """),
         params,
@@ -2284,6 +2363,10 @@ def listar_planes_pago(
     return [
         {
             **dict(r),
+            "tipo_plan_pago": (
+                _normalizar_tipo_plan_pago(r.get("tipo_plan_pago"))
+                or _normalizar_tipo_plan_pago(r.get("carrera_modalidad_codigo"))
+            ),
             "total_plan": float(r["total_plan"] or 0),
             "total_pagado": float(r["total_pagado"] or 0),
             "total_beca": float(r["total_beca"] or 0),
@@ -3453,7 +3536,12 @@ def descargar_plan_pago_pdf(
             for r in materias_rows
         ]
 
+    tipo_plan_label = _label_tipo_plan_pago(
+        plan.get("tipo_plan_pago") or plan.get("carrera_modalidad_codigo")
+    )
+
     plan_pdf = {
+        "tipo_plan_pago": tipo_plan_label,
         "cant_materias": len(materias_pdf),
         "total_pensum": len(materias_pdf),
         "condicion": (
@@ -3527,7 +3615,11 @@ def descargar_plan_pago_pdf(
             "telefono": (estudiante or {}).get("phone") if estudiante else None,
             "correo": (estudiante or {}).get("correo") if estudiante else None,
         },
-        "carrera": {"carrera_nombre": plan.get("carrera_nombre"), "regimen": "Regular"},
+        "carrera": {
+            "carrera_nombre": plan.get("carrera_nombre"),
+            "regimen": tipo_plan_label,
+            "tipo_plan_pago": tipo_plan_label,
+        },
         "periodo": {"nombre": plan.get("periodo_nombre"), "fecha_inicio": None, "fecha_fin": None},
         "plan": plan_pdf,
         "cargos": cargos_pdf,

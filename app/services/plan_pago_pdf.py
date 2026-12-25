@@ -119,13 +119,19 @@ def generar_plan_pago_pdf(datos: Dict[str, Any]) -> bytes:
     plan = datos.get("plan", {})
     carrera = datos.get("carrera", {})
 
+    tipo_plan_txt = (
+        plan.get("tipo_plan_pago")
+        or carrera.get("tipo_plan_pago")
+        or carrera.get("regimen")
+        or "Regular"
+    )
     campos_resumen = [
         ("ESTUDIANTE", est.get("nombre_completo", "N/A")),
         ("CÉDULA IDENTIDAD", est.get("cedula_identidad", "S/CI")),
         ("CÓDIGO ALUMNO", est.get("codigo_estudiante", "S/C")),
         ("TELÉFONO", est.get("telefono", "-")),
         ("CARRERA", carrera.get("carrera_nombre") or "Carrera por asignar"),
-        ("RÉGIMEN", carrera.get("regimen") or "Regular"),
+        ("PLAN DE PAGO", tipo_plan_txt),
         ("MATERIAS CURSADAS", f"{plan.get('cant_materias', 0)} de {plan.get('total_pensum', 0)}"),
         ("CONDICIÓN", plan.get("condicion", "REGULAR")),
     ]
