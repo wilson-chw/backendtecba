@@ -5,11 +5,6 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.lib.units import cm
-from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -300,6 +295,11 @@ def reporte_cumplimiento_pdf(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     plazo, items = _consultar_cumplimiento(db, tipo, plazo_id, periodo_academico_id, carrera_id, estado_entrega, q)
 
     buffer = io.BytesIO()

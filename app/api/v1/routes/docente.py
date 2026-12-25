@@ -6,7 +6,6 @@ from app.core.database import get_db
 from app.core.deps import get_current_user, require_roles
 from app.core.roles import ACADEMIC_READ_ROLES, DOCENTE_ONLY_ROLES
 from pydantic import BaseModel
-from app.services.planilla_pdf import generar_planilla_asistencia_oferta
 
 from app.schemas.docente import (
     AsignaturaDocente,
@@ -71,6 +70,7 @@ def descargar_planilla_asistencia_oferta(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES, *DOCENTE_ONLY_ROLES)),
 ):
+    from app.services.planilla_pdf import generar_planilla_asistencia_oferta
     try:
         pdf_bytes = generar_planilla_asistencia_oferta(db, oferta_id=oferta_id)
         if not pdf_bytes:

@@ -16,10 +16,6 @@ from app.schemas.clases_planificadas import (
     OfertaConHorarios,
 )
 from app.crud import clases_planificadas_crud as crud
-from app.services.horarios_excel import (
-    exportar_plantilla_horarios,
-    importar_horarios_excel_stream,
-)
 
 router = APIRouter()
 
@@ -33,6 +29,7 @@ def exportar_horarios_excel(
     current_user=Depends(get_current_user),
 ):
     """Genera y descarga el archivo Excel con los horarios y el pensum del período/carrera."""
+    from app.services.horarios_excel import exportar_plantilla_horarios
     if current_user["role_code"] not in HORARIO_CLASES_READ_ROLES:
         raise HTTPException(status_code=403, detail="Sin permiso para exportar horarios.")
 
@@ -76,6 +73,7 @@ async def importar_horarios_progreso(
         raise HTTPException(status_code=413, detail="El archivo supera el límite de 20 MB.")
 
     def generador():
+        from app.services.horarios_excel import importar_horarios_excel_stream
         db = SessionLocal()
         try:
             for linea in importar_horarios_excel_stream(

@@ -14,6 +14,10 @@ if str(BACKEND_ROOT) not in sys.path:
 # Las pruebas no deben depender del secreto inseguro del .env local.
 os.environ["JWT_SECRET_KEY"] = "tests-only-jwt-secret-2026-with-32-bytes"
 
+# Aislamiento de pruebas: tiempo real en memoria y sin persistencia en PostgreSQL.
+os.environ["REALTIME_MODE"] = "polling"
+os.environ["REALTIME_EVENT_STORE"] = "memory"
+
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:

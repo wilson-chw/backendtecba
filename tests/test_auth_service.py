@@ -14,6 +14,10 @@ class _FakeResult:
     def first(self) -> dict | None:
         return self._row
 
+    def scalar(self):
+        # authenticate_user consulta si el usuario tambien tiene rol DOCENTE.
+        return False
+
 
 class _FakeSession:
     def __init__(self, row: dict | None) -> None:

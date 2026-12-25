@@ -12,11 +12,6 @@ from sqlalchemy.orm import Session
 
 import io
 
-from reportlab.lib import colors as rl_colors
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import cm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from app.core.deps import get_current_user, get_db, require_roles
 from app.core.roles import (
@@ -27,9 +22,6 @@ from app.core.roles import (
     GERENCIAL_READ_ROLES,
     HORARIO_CLASES_READ_ROLES,
 )
-from app.services.planilla_pdf import generar_planilla_sesion
-from app.services.horario_clases_pdf import generar_pdf_horario_clases
-from app.services.pdf_utils import NARANJA as _NARANJA, encabezado_institucional, caja_resumen
 from app.api.v1.routes.matriculaciones import _SELECT_MATRICULACION
 
 router = APIRouter()
@@ -604,6 +596,12 @@ def reporte_asistencias_pdf(
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> Response:
     """Genera un PDF institucional consolidado con resumen de asistencia y alumnos en riesgo."""
+    from app.services.pdf_utils import NARANJA as _NARANJA, caja_resumen, encabezado_institucional
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     params: dict = {}
     filtro_periodo = ""
     filtro_carrera = ""
@@ -984,6 +982,7 @@ def exportar_planilla_pdf(
     db: Session = Depends(get_db),
     _: dict = Depends(get_current_user),
 ) -> Response:
+    from app.services.planilla_pdf import generar_planilla_sesion
     pdf_bytes = generar_planilla_sesion(db, sesion_id)
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="Sesión no encontrada.")
@@ -1002,6 +1001,12 @@ def exportar_malla_pdf(
     db: Session = Depends(get_db),
     _: dict = Depends(get_current_user),
 ) -> Response:
+    from app.services.pdf_utils import NARANJA as _NARANJA, caja_resumen, encabezado_institucional
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     carrera = db.execute(
         text("""
             SELECT c.id, c.codigo, c.nombre, c.nombre_oficial, c.duracion,
@@ -1132,6 +1137,12 @@ def reporte_matriculaciones_pdf(
     db: Session = Depends(get_db),
     _: dict = Depends(get_current_user),
 ) -> Response:
+    from app.services.pdf_utils import NARANJA as _NARANJA, caja_resumen, encabezado_institucional
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     extra = ""
     params: dict = {}
 
@@ -1241,6 +1252,12 @@ def reporte_padron_estudiantes(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*ACADEMIC_READ_ROLES)),
 ) -> Response:
+    from app.services.pdf_utils import NARANJA as _NARANJA, caja_resumen, encabezado_institucional
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     params: dict = {}
     filters = ["e.eliminado_en IS NULL"]
     if search:
@@ -1355,6 +1372,7 @@ def reporte_horario_clases_pdf(
     db: Session = Depends(get_db),
     _: dict = Depends(require_roles(*HORARIO_CLASES_READ_ROLES)),
 ) -> Response:
+    from app.services.horario_clases_pdf import generar_pdf_horario_clases
     pdf_bytes = generar_pdf_horario_clases(
         db=db,
         periodo_id=periodo_id,
@@ -2085,6 +2103,12 @@ def dashboard_academico_exportar_pdf(
     _: dict = Depends(require_roles(*GERENCIAL_READ_ROLES)),
 ) -> Response:
     """Genera un archivo PDF oficial con el formato institucional TECBA."""
+    from app.services.pdf_utils import NARANJA as _NARANJA, caja_resumen, encabezado_institucional
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     where_sql, params = _parse_dashboard_filters(
         modalidad_id, periodo_id, carrera_id, search, periodo_ids, carrera_ids
     )

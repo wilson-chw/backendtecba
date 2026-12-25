@@ -7,18 +7,12 @@ from typing import Callable, Iterator, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from openpyxl import load_workbook
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal, get_db
 from app.core.deps import require_roles
 from app.core.roles import ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO
-from app.services.estudiantes_kinterno import (
-    parsear_estudiantes_kinterno,
-    previsualizar_estudiantes_kinterno,
-    registrar_estudiantes_kinterno,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +305,7 @@ def _parsear_notas_csv(raw: bytes) -> list[dict]:
 
 def _parsear_notas_xlsx(raw: bytes) -> list[dict]:
     """Decodifica y valida un Excel (.xlsx/.xlsm), incluyendo el formato kinterno."""
+    from openpyxl import load_workbook
     try:
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     except Exception as exc:  # noqa: BLE001
@@ -499,6 +494,7 @@ async def importar_notas(
 
 
 def _leer_estudiantes_excel(file: UploadFile) -> list[dict]:
+    from app.services.estudiantes_kinterno import parsear_estudiantes_kinterno
     filename = file.filename or ""
     extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if extension == "xls":
@@ -527,6 +523,7 @@ def preview_estudiantes_kinterno(
     _: dict = Depends(require_roles(*NOTAS_ROLES)),
 ) -> dict:
     """Informa cuántos estudiantes del Excel kinterno aún no están registrados."""
+    from app.services.estudiantes_kinterno import previsualizar_estudiantes_kinterno
     estudiantes = _leer_estudiantes_excel(file)
     return previsualizar_estudiantes_kinterno(db, estudiantes)
 
@@ -538,6 +535,7 @@ def registrar_estudiantes_desde_kinterno(
     current_user: dict = Depends(require_roles(*NOTAS_ROLES)),
 ) -> dict:
     """Registra en bloque los estudiantes del Excel y vincula sus notas históricas."""
+    from app.services.estudiantes_kinterno import registrar_estudiantes_kinterno
     estudiantes = _leer_estudiantes_excel(file)
     try:
         return registrar_estudiantes_kinterno(

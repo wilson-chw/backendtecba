@@ -13,9 +13,6 @@ from io import BytesIO
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -31,14 +28,41 @@ PANEL_ALUMNOS_ROLES = (ROLE_ADMIN, ROLE_ASISTENTE_ACADEMICO)
 
 _XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
-_HEADER_FILL = PatternFill("solid", fgColor="DC661F")
-_HEADER_FONT = Font(bold=True, color="FFFFFF", size=10)
-_BODY_FONT = Font(size=10)
-_BOLD_FONT = Font(bold=True, size=10)
-_TITLE_FONT = Font(bold=True, size=14, color="0F172A")
-_SUBTITLE_FONT = Font(bold=True, size=11, color="334155")
-_THIN = Side(style="thin", color="E2E8F0")
-_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+_XLSX_READY = False
+
+
+def _ensure_xlsx() -> None:
+    """Carga openpyxl solo al exportar Excel para reducir memoria por proceso."""
+    global _XLSX_READY, Workbook, Alignment, Border, Font, PatternFill, Side, get_column_letter
+    global _HEADER_FILL, _HEADER_FONT, _BODY_FONT, _BOLD_FONT, _TITLE_FONT, _SUBTITLE_FONT, _THIN, _BORDER
+    if _XLSX_READY:
+        return
+    from openpyxl import Workbook as _Workbook
+    from openpyxl.styles import (
+        Alignment as _Alignment,
+        Border as _Border,
+        Font as _Font,
+        PatternFill as _PatternFill,
+        Side as _Side,
+    )
+    from openpyxl.utils import get_column_letter as _get_column_letter
+
+    Workbook = _Workbook
+    Alignment = _Alignment
+    Border = _Border
+    Font = _Font
+    PatternFill = _PatternFill
+    Side = _Side
+    get_column_letter = _get_column_letter
+    _HEADER_FILL = PatternFill("solid", fgColor="DC661F")
+    _HEADER_FONT = Font(bold=True, color="FFFFFF", size=10)
+    _BODY_FONT = Font(size=10)
+    _BOLD_FONT = Font(bold=True, size=10)
+    _TITLE_FONT = Font(bold=True, size=14, color="0F172A")
+    _SUBTITLE_FONT = Font(bold=True, size=11, color="334155")
+    _THIN = Side(style="thin", color="E2E8F0")
+    _BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+    _XLSX_READY = True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1160,6 +1184,7 @@ def obtener_expediente_panel(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _style_header_row(ws, row: int, ncols: int) -> None:
+    _ensure_xlsx()
     for col in range(1, ncols + 1):
         cell = ws.cell(row=row, column=col)
         cell.fill = _HEADER_FILL
@@ -1169,6 +1194,7 @@ def _style_header_row(ws, row: int, ncols: int) -> None:
 
 
 def _write_body_row(ws, row: int, values: list[Any], ncols: int) -> None:
+    _ensure_xlsx()
     for col in range(1, ncols + 1):
         value = values[col - 1] if col - 1 < len(values) else None
         cell = ws.cell(row=row, column=col, value=value)
@@ -1178,6 +1204,7 @@ def _write_body_row(ws, row: int, values: list[Any], ncols: int) -> None:
 
 
 def _auto_widths(ws, min_width: int = 12, max_width: int = 52) -> None:
+    _ensure_xlsx()
     for column_cells in ws.columns:
         letter = get_column_letter(column_cells[0].column)
         max_len = 0
@@ -1193,6 +1220,7 @@ def _safe_filename(value: str) -> str:
 
 
 def _save_workbook(wb: Workbook) -> BytesIO:
+    _ensure_xlsx()
     buffer = BytesIO()
     wb.save(buffer)
     buffer.seek(0)
@@ -1200,6 +1228,7 @@ def _save_workbook(wb: Workbook) -> BytesIO:
 
 
 def _sheet_titles(ws, titulo: str, lines: list[str], ncols: int) -> int:
+    _ensure_xlsx()
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncols)
     cell = ws.cell(row=1, column=1, value=titulo)
     cell.font = _TITLE_FONT
@@ -1218,6 +1247,7 @@ def _exportar_notas_excel(
     periodo_id: int | None,
     gestion: str | None,
 ) -> tuple[bytes, str]:
+    _ensure_xlsx()
     gestiones = expediente["gestiones"]
     if periodo_id is not None:
         seleccionadas = [
@@ -1313,6 +1343,7 @@ def _exportar_notas_excel(
 
 
 def _exportar_deudas_excel(expediente: dict[str, Any]) -> tuple[bytes, str]:
+    _ensure_xlsx()
     est = expediente["estudiante"]
     resumen = expediente["resumen"]
     wb = Workbook()
